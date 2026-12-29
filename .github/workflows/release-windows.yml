@@ -41,11 +41,27 @@ jobs:
       - name: Smoke test built portable bundle
         shell: pwsh
         run: |
-          ./dist/gsdoc/gsdoc.exe --help
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $out = & ./dist/gsdoc/gsdoc.exe --help 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::gsdoc.exe --help failed (exit $LASTEXITCODE): $($out -join ' ')"
+            exit 1
+          }
+          $statusOut = & ./dist/gsdoc/gsdoc.exe status --json 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::gsdoc.exe status --json failed (exit $LASTEXITCODE): $($statusOut -join ' ')"
+            exit 1
+          }
+          $statusJson = ($statusOut -join "`n") | ConvertFrom-Json
+          if (-not $statusJson.ok) {
+            Write-Host "::error::gsdoc.exe status --json returned ok=false"
+            exit 1
+          }
           foreach ($f in @("gsdoc-mcp.exe", "gsdoc-gui.exe", "_internal", "configure-ai.ps1", "skills/gsdoc/SKILL.md", "README-portable.txt")) {
             $p = Join-Path "dist/gsdoc" $f
             if (-not (Test-Path -LiteralPath $p)) {
-              throw "Missing expected portable bundle item: $p"
+              Write-Host "::error::Missing expected portable bundle item: $p"
+              exit 1
             }
           }
 
