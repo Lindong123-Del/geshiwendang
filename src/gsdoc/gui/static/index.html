@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>格式文档 gsdoc — 本地离线文档工具箱</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">GS</div>
+        <div>
+          <div class="brand-title">格式文档 gsdoc</div>
+          <div class="brand-sub">零广告 · 纯本地 · 原件永不覆盖</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="navList">
+        <button class="nav-item active" data-tab="compress">
+          <span class="nav-icon">📦</span>
+          <span>PDF 压缩瘦身</span>
+        </button>
+        <button class="nav-item" data-tab="organize">
+          <span class="nav-icon">✂️</span>
+          <span>合并 / 拆分 / 转图</span>
+        </button>
+        <button class="nav-item" data-tab="watermark">
+          <span class="nav-icon">🧹</span>
+          <span>一键去水印</span>
+        </button>
+        <button class="nav-item" data-tab="convert">
+          <span class="nav-icon">🔄</span>
+          <span>万能格式互转</span>
+        </button>
+        <button class="nav-item" data-tab="office">
+          <span class="nav-icon">📝</span>
+          <span>Office 排版与批量</span>
+        </button>
+        <div class="nav-divider"></div>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-icon">⚙️</span>
+          <span>工作区与 AI 设置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-pill" id="engineBadge">正在检测引擎...</div>
+        <div class="version-text" id="versionText">v0.1.0</div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <!-- 1. PDF 压缩瘦身 -->
+      <section class="panel active" id="tab-compress">
+        <header class="panel-header">
+          <h1>PDF 压缩瘦身</h1>
+          <p>把动辄几十 MB 的 PDF 压小，默认另存为新文件，原稿绝对不会被修改。</p>
+        </header>
+
+        <div class="card">
+          <div class="dropzone" data-input="compressFile" data-accept=".pdf">
+            <input type="file" id="compressFile" accept=".pdf" hidden />
+            <div class="drop-icon">📄</div>
+            <div class="drop-title">把 PDF 拖到这里，或点击选择文件</div>
+            <div class="drop-hint" id="compressFileName">支持单个 PDF 文件，纯本地离线处理</div>
+          </div>
+
+          <div class="form-row">
+            <label class="field-label">选择压缩力度</label>
+            <div class="segmented" id="compressLevelGroup">
+              <button type="button" class="seg-btn" data-value="lossless">
+                <strong>轻度无损</strong>
+                <small>画质零损失，优化内部结构</small>
+              </button>
+              <button type="button" class="seg-btn active" data-value="balanced">
+                <strong>中度推荐</strong>
+                <small>150 DPI 清晰可读，瘦身明显</small>
+              </button>
+              <button type="button" class="seg-btn" data-value="extreme">
+                <strong>强力极限</strong>
+                <small>96 DPI 适合传微信/邮件</small>
+              </button>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button class="btn btn-primary" id="btnCompress">开始压缩 PDF</button>
+          </div>
+          <div class="result-box" id="compressResult"></div>
+        </div>
+      </section>
+
+      <!-- 2. PDF 合并 / 拆分 / 转图片 -->
+      <section class="panel" id="tab-organize">
+        <header class="panel-header">
+          <h1>PDF 合并 / 拆分 / 转图片</h1>
+          <p>告别收费弹窗，常用页面操作全都在本机秒级完成。</p>
+        </header>
+
+        <div class="grid-2">
+          <div class="card">
+            <h2>合并多个 PDF</h2>
+            <p class="card-desc">按选择顺序把多份 PDF 合成一份。</p>
+            <div class="dropzone compact" data-input="mergeFiles" data-accept=".pdf" data-multiple="true">
+              <input type="file" id="mergeFiles" accept=".pdf" multiple hidden />
+              <div class="drop-title">拖入或选择 2 个以上 PDF</div>
+              <div class="drop-hint" id="mergeFilesName">未选择文件</div>
+            </div>
+            <div class="actions">
+              <button class="btn btn-primary" id="btnMerge">合并成一个 PDF</button>
+            </div>
+            <div class="result-box" id="mergeResult"></div>
+          </div>
+
+          <div class="card">
+            <h2>拆分 PDF / 批量转图片</h2>
+            <p class="card-desc">按页码拆分文件，或把每一页导出成高清图片打包下载。</p>
+            <div class="dropzone compact" data-input="splitFile" data-accept=".pdf">
+              <input type="file" id="splitFile" accept=".pdf" hidden />
+              <div class="drop-title">拖入或选择单个 PDF</div>
+              <div class="drop-hint" id="splitFileName">未选择文件</div>
+            </div>
+
+            <div class="inline-fields">
+              <div>
+                <label class="field-label" for="splitRanges">页码范围（选填）</label>
+                <input id="splitRanges" class="input" placeholder="如 1-3;4-6 或留空每页拆一份" />
+              </div>
+              <div>
+                <label class="field-label" for="imageDpi">转图清晰度</label>
+                <select id="imageDpi" class="input">
+                  <option value="150" selected>150 DPI（高清推荐）</option>
+                  <option value="300">300 DPI（打印级超清）</option>
+                  <option value="100">100 DPI（轻量小图）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="actions">
+              <button class="btn btn-primary" id="btnSplit">拆分 PDF</button>
+              <button class="btn btn-secondary" id="btnToImages">批量转成图片</button>
+            </div>
+            <div class="result-box" id="splitResult"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 一键去水印（两步安全确认） -->
+      <section class="panel" id="tab-watermark">
+        <header class="panel-header">
+          <h1>一键去水印（PDF + Word）</h1>
+          <p>采用「先扫描预览 → 你确认后再清理」两步保险，防止误删正文内容。</p>
+        </header>
+
+        <div class="card">
+          <div class="dropzone" data-input="wmFile" data-accept=".pdf,.docx">
+            <input type="file" id="wmFile" accept=".pdf,.docx" hidden />
+            <div class="drop-icon">🧹</div>
+            <div class="drop-title">拖入 PDF 或 Word (.docx) 文件</div>
+            <div class="drop-hint" id="wmFileName">支持 PDF 重复文字/图片水印 与 Word 页眉底纹水印</div>
+          </div>
+
+          <div class="form-row">
+            <label class="field-label" for="wmKeywords">指定水印关键词（可选，多个用逗号隔开）</label>
+            <input id="wmKeywords" class="input" placeholder="例如：机密, 仅供内部参考, 草稿（留空则自动识别重复水印）" />
+          </div>
+
+          <div class="actions">
+            <button class="btn btn-primary" id="btnWmPreview">第一步：先扫描水印（不改文件）</button>
+            <button class="btn btn-danger" id="btnWmApply" disabled>第二步：确认清理并生成新文件</button>
+          </div>
+
+          <div class="result-box" id="wmPreviewResult"></div>
+          <div class="result-box" id="wmApplyResult"></div>
+        </div>
+      </section>
+
+      <!-- 4. 万能格式互转 -->
+      <section class="panel" id="tab-convert">
+        <header class="panel-header">
+          <h1>万能格式互转</h1>
+          <p>电子版 PDF 断网秒转 Word / Excel 表格 / Markdown；扫描件支持本地识字或你自己的 AI 视觉接口。</p>
+        </header>
+
+        <div class="card">
+          <div class="dropzone" data-input="convertFile" data-accept=".pdf,.docx,.xlsx,.pptx,.md,.csv">
+            <input type="file" id="convertFile" accept=".pdf,.docx,.xlsx,.pptx,.md,.csv" hidden />
+            <div class="drop-icon">🔄</div>
+            <div class="drop-title">拖入 PDF / Word / Excel / PPT / Markdown / CSV</div>
+            <div class="drop-hint" id="convertFileName">自动识别源文件类型</div>
+          </div>
+
+          <div class="inline-fields">
+            <div>
+              <label class="field-label" for="convertTarget">目标格式</label>
+              <select id="convertTarget" class="input">
+                <option value="docx">Word 文档 (.docx)</option>
+                <option value="xlsx">Excel 表格 (.xlsx)</option>
+                <option value="md">Markdown 文本 (.md)</option>
+                <option value="pdf">PDF 文档 (.pdf)</option>
+                <option value="csv">CSV 表格 (.csv)</option>
+                <option value="pptx">PPT 演示文稿 (.pptx)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="convertMode">PDF 识别档位（仅 PDF 转换时生效）</label>
+              <select id="convertMode" class="input">
+                <option value="auto" selected>智能自动（电子版秒转，扫描件自动尝试 OCR）</option>
+                <option value="fast">极速离线（纯电子版 PDF，不调用 OCR）</option>
+                <option value="ocr">本地中文识字（轻量 CPU OCR，适合扫描件）</option>
+                <option value="vlm">我的 AI 视觉模型（适合复杂公式/跨页合并表格）</option>
+                <option value="mineru">本地 MinerU 引擎（需已安装）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button class="btn btn-primary" id="btnConvert">开始转换</button>
+          </div>
+          <div class="result-box" id="convertResult"></div>
+        </div>
+      </section>
+
+      <!-- 5. Office 排版规范化与批量处理 -->
+      <section class="panel" id="tab-office">
+        <header class="panel-header">
+          <h1>Office 一键排版与批量工具</h1>
+          <p>一键整理 Word 凌乱字体行距、批量套模板填字、多份 Excel 自动合并。</p>
+        </header>
+
+        <div class="grid-2">
+          <div class="card">
+            <h2>Word 一键规范排版</h2>
+            <p class="card-desc">快速统一整篇文档的中文字体、字号、行距与标题层级。</p>
+            <div class="dropzone compact" data-input="normFile" data-accept=".docx">
+              <input type="file" id="normFile" accept=".docx" hidden />
+              <div class="drop-title">拖入 Word (.docx) 文件</div>
+              <div class="drop-hint" id="normFileName">未选择文件</div>
+            </div>
+            <div class="form-row">
+              <label class="field-label" for="normPreset">选择排版模板</label>
+              <select id="normPreset" class="input">
+                <option value="standard_cn" selected>通用中文报告（微软雅黑 · 小四 · 1.5倍行距）</option>
+                <option value="official_cn">中文公文规范（仿宋_GB2312 · 三号 · 28磅行距）</option>
+                <option value="academic_cn">学术论文规范（宋体 + Times New Roman · 1.25倍行距）</option>
+              </select>
+            </div>
+            <div class="actions">
+              <button class="btn btn-primary" id="btnNormalize">一键美化并另存</button>
+            </div>
+            <div class="result-box" id="normResult"></div>
+          </div>
+
+          <div class="card">
+            <h2>多份 Excel 表格合并</h2>
+            <p class="card-desc">把多个 .xlsx 汇总到一个文件里，支持上下追加或分 Sheet 合并。</p>
+            <div class="dropzone compact" data-input="xlsxMergeFiles" data-accept=".xlsx" data-multiple="true">
+              <input type="file" id="xlsxMergeFiles" accept=".xlsx" multiple hidden />
+              <div class="drop-title">拖入 2 个以上 Excel (.xlsx)</div>
+              <div class="drop-hint" id="xlsxMergeFilesName">未选择文件</div>
+            </div>
+            <div class="form-row">
+              <label class="field-label" for="xlsxMergeMode">合并方式</label>
+              <select id="xlsxMergeMode" class="input">
+                <option value="append_rows" selected>上下拼接到同一张表（自动对齐表头）</option>
+                <option value="separate_sheets">各自保留为独立工作表（多 Sheet）</option>
+              </select>
+            </div>
+            <div class="actions">
+              <button class="btn btn-primary" id="btnXlsxMerge">合并 Excel</button>
+            </div>
+            <div class="result-box" id="xlsxMergeResult"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. 工作区与 AI 设置 -->
+      <section class="panel" id="tab-settings">
+        <header class="panel-header">
+          <h1>工作区、引擎状态与 AI 设置</h1>
+          <p>配置 AI 允许访问的安全文件夹、查看本地引擎状态、按需填入你自己的视觉模型网关。</p>
+        </header>
+
+        <div class="grid-2">
+          <div class="card">
+            <h2>安全工作区设置（管住 AI 的手）</h2>
+            <p class="card-desc">你在界面手动拖文件不受限制；让 AI 自动调用时，只允许访问下面列出的目录。</p>
+            <div class="form-row">
+              <label class="field-label" for="cfgWorkspace">默认工作区路径（如 AI-Office-Workspace）</label>
+              <input id="cfgWorkspace" class="input" placeholder="例如 G:\My Drive\AI-Office-Workspace" />
+            </div>
+            <div class="form-row">
+              <label class="field-label" for="cfgRoots">AI 允许访问的目录列表（每行一个路径）</label>
+              <textarea id="cfgRoots" class="input textarea" rows="3"></textarea>
+            </div>
+            <div class="form-row checkbox-row">
+              <input type="checkbox" id="cfgEnforce" checked />
+              <label for="cfgEnforce">开启 MCP 路径白名单保护（强烈推荐开启）</label>
+            </div>
+
+            <h2 style="margin-top: 20px;">可选：我的 AI 视觉接口（处理复杂扫描件）</h2>
+            <p class="card-desc">支持本地网关（如 http://127.0.0.1:3425/v1）或任意 OpenAI 兼容接口，密钥只保存在本机。</p>
+            <div class="form-row">
+              <label class="field-label" for="cfgVlmUrl">接口地址 (Base URL)</label>
+              <input id="cfgVlmUrl" class="input" placeholder="http://127.0.0.1:3425/v1" />
+            </div>
+            <div class="inline-fields">
+              <div>
+                <label class="field-label" for="cfgVlmModel">模型名称</label>
+                <input id="cfgVlmModel" class="input" placeholder="例如 gemini-2.5-flash" />
+              </div>
+              <div>
+                <label class="field-label" for="cfgVlmKey">API Key（留空保持原值）</label>
+                <input id="cfgVlmKey" type="password" class="input" placeholder="sk-..." />
+              </div>
+            </div>
+            <div class="actions">
+              <button class="btn btn-primary" id="btnSaveConfig">保存本机设置</button>
+            </div>
+            <div class="result-box" id="configResult"></div>
+          </div>
+
+          <div class="card">
+            <h2>本地引擎体检表</h2>
+            <p class="card-desc">内置核心引擎开箱即用，外部增强引擎按需安装即可，永不强迫更新。</p>
+            <div class="engine-list" id="engineList">正在检测...</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

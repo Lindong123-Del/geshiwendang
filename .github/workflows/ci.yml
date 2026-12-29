@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "**/pyproject.toml"
+
+      - name: Sync dependencies (dev)
+        run: uv sync --extra dev
+
+      - name: Lint with Ruff
+        run: uv run ruff check src tests
+
+      - name: Run test suite
+        shell: bash
+        run: |
+          set -o pipefail
+          uv run pytest -v --tb=short 2>&1 | tee pytest-output.log || {
+            echo "::error::$(grep -E 'FAILED|ERROR' pytest-output.log | head -n 15 | tr '\n' ' ')"
+            exit 1
+          }

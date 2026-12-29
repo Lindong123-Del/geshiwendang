@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+*.spec.bak
+
+# Local runtime & secrets (never commit user keys or audit logs)
+.env
+.env.*
+.gsdoc/
+audit.jsonl
+config.local.json
+
+# Tests & caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# OS & IDEs
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.bak
+*.bak.*

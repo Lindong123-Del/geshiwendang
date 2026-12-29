@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gsdoc"
+version = "0.1.0"
+description = "格式文档 (gsdoc) — 独立零广告的本地 PDF 与 AI Office 工具箱（Win11 桌面端 + 统一 CLI + 低 Token MCP）"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Lindong123-Del" }]
+dependencies = [
+    "pymupdf>=1.25.0",
+    "pikepdf>=9.5.0",
+    "pdfplumber>=0.11.4",
+    "pillow>=11.0.0",
+    "python-docx>=1.1.2",
+    "openpyxl>=3.1.5",
+    "python-pptx>=1.0.2",
+    "lxml>=5.3.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "python-multipart>=0.0.20",
+    "click>=8.1.0",
+    "pydantic>=2.10.0",
+]
+
+[project.optional-dependencies]
+ocr = [
+    "rapidocr-onnxruntime>=1.4.0",
+]
+desktop = [
+    "pywebview>=5.3.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+gsdoc = "gsdoc.cli.main:app_entry"
+gsdoc-mcp = "gsdoc.mcp.server:run_stdio"
+gsdoc-gui = "gsdoc.gui.launcher:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gsdoc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "src"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501", "B008"]
