@@ -363,9 +363,9 @@ def _create_chinese_template_pptx(target: Path) -> Path:
     body_tf = slide.placeholders[1].text_frame
     body_tf.clear()
     p = body_tf.paragraphs[0]
-    p.add_run("牵头单位：{{")
-    p.add_run("客户方")
-    p.add_run("}}")
+    for seg in ("牵头单位：{{", "客户方", "}}"):
+        run = p.add_run()
+        run.text = seg
 
     tbl_shape = slide.shapes.add_table(2, 2, Inches(1.0), Inches(3.5), Inches(6.0), Inches(1.2))
     tbl = tbl_shape.table
