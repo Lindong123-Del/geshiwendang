@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import platform
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -1307,6 +1308,12 @@ def cmd_mcp(ctx: click.Context) -> None:
 
 def app_entry() -> None:
     """pyproject.toml 中 gsdoc 命令的统一入口。"""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
     cli(prog_name="gsdoc")
 
 
