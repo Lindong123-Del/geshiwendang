@@ -23,6 +23,7 @@ jobs:
         with:
           python-version: "3.12"
           enable-cache: true
+          cache-dependency-glob: "**/pyproject.toml"
 
       - name: Sync dependencies (dev + desktop)
         run: uv sync --extra dev --extra desktop
