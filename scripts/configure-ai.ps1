@@ -33,7 +33,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {
+    # Ignore in non-console hosts (e.g. Desktop shortcut / redirected handles).
+}
 
 function Normalize-WinPath {
     param([Parameter(Mandatory = $true)][string]$PathText)
@@ -41,7 +45,30 @@ function Normalize-WinPath {
     if ($trimmed.Length -ge 2 -and $trimmed[1] -eq ':' -and [char]::IsLetter($trimmed[0])) {
         $trimmed = $trimmed.Substring(0, 1).ToUpperInvariant() + $trimmed.Substring(1)
     }
+    while ($trimmed.Length -gt 3 -and ($trimmed.EndsWith('\') -or $trimmed.EndsWith('/'))) {
+        $trimmed = $trimmed.Substring(0, $trimmed.Length - 1)
+    }
     return $trimmed
+}
+
+function ConvertFrom-JsonSafe {
+    param([Parameter(Mandatory = $true)][string]$JsonText)
+    try {
+        return ($JsonText | ConvertFrom-Json)
+    } catch {
+        $origErr = $_
+        $errMsg = if ($null -ne $_.Exception) { [string]$_.Exception.Message } else { "" }
+        # Windows PowerShell 5.1 ConvertFrom-Json enforces a 2 MB maxJsonLength limit;
+        # fall back to JavaScriptSerializer with MaxJsonLength = [int]::MaxValue for large .claude.json files.
+        if ($PSVersionTable.PSVersion.Major -lt 6 -and ($JsonText.Length -ge 1048576 -or $errMsg -match 'maxJsonLength|length exceeds')) {
+            Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+            $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            $serializer.MaxJsonLength = [int]::MaxValue
+            $serializer.RecursionLimit = 100
+            return $serializer.DeserializeObject($JsonText)
+        }
+        throw $origErr
+    }
 }
 
 function Write-Utf8NoBom {
@@ -236,7 +263,7 @@ function Build-UpdatedJsonConfig {
     if (Test-Path -LiteralPath $FilePath -PathType Leaf) {
         $raw = Get-Content -LiteralPath $FilePath -Raw -Encoding UTF8
         if (-not [string]::IsNullOrWhiteSpace($raw)) {
-            $parsed = ConvertTo-OrderedMap ($raw | ConvertFrom-Json)
+            $parsed = ConvertTo-OrderedMap (ConvertFrom-JsonSafe -JsonText $raw)
             if ($parsed -is [System.Collections.IDictionary]) {
                 $rootObj = $parsed
             } else {
@@ -273,6 +300,202 @@ function Build-UpdatedJsonConfig {
     }
 }
 
+function Get-TomlHeaderSegments {
+    param([Parameter(Mandatory = $true)][string]$TrimmedLine)
+
+    if (-not $TrimmedLine.StartsWith('[')) {
+        return $null
+    }
+
+    $isArray = $TrimmedLine.StartsWith('[[')
+    $startIdx = if ($isArray) { 2 } else { 1 }
+    $len = $TrimmedLine.Length
+    $inQuote = [char]0
+    $escaped = $false
+    $endIdx = -1
+    $afterIdx = $len
+
+    for ($i = $startIdx; $i -lt $len; $i++) {
+        $ch = $TrimmedLine[$i]
+        if ($inQuote -ne [char]0) {
+            if ($inQuote -eq '"' -and $escaped) {
+                $escaped = $false
+                continue
+            }
+            if ($inQuote -eq '"' -and $ch -eq '\') {
+                $escaped = $true
+                continue
+            }
+            if ($ch -eq $inQuote) {
+                $inQuote = [char]0
+            }
+            continue
+        }
+        if ($ch -eq '"' -or $ch -eq "'") {
+            $inQuote = $ch
+            continue
+        }
+        if ($ch -eq ']') {
+            if ($isArray) {
+                if (($i + 1) -lt $len -and $TrimmedLine[$i + 1] -eq ']') {
+                    $endIdx = $i
+                    $afterIdx = $i + 2
+                    break
+                }
+                return $null
+            } else {
+                $endIdx = $i
+                $afterIdx = $i + 1
+                break
+            }
+        }
+    }
+
+    if ($endIdx -lt 0) {
+        return $null
+    }
+
+    $tail = if ($afterIdx -lt $len) { $TrimmedLine.Substring($afterIdx).Trim() } else { "" }
+    if ($tail.Length -gt 0 -and -not $tail.StartsWith('#')) {
+        return $null
+    }
+
+    $headerBody = $TrimmedLine.Substring($startIdx, $endIdx - $startIdx)
+    $segments = New-Object System.Collections.Generic.List[string]
+    $buf = New-Object System.Text.StringBuilder
+    $inQuote = [char]0
+    $escaped = $false
+
+    for ($i = 0; $i -lt $headerBody.Length; $i++) {
+        $ch = $headerBody[$i]
+        if ($inQuote -ne [char]0) {
+            if ($inQuote -eq '"' -and $escaped) {
+                [void]$buf.Append($ch)
+                $escaped = $false
+                continue
+            }
+            if ($inQuote -eq '"' -and $ch -eq '\') {
+                [void]$buf.Append($ch)
+                $escaped = $true
+                continue
+            }
+            if ($ch -eq $inQuote) {
+                $inQuote = [char]0
+                [void]$buf.Append($ch)
+                continue
+            }
+            [void]$buf.Append($ch)
+            continue
+        }
+        if ($ch -eq '"' -or $ch -eq "'") {
+            $inQuote = $ch
+            [void]$buf.Append($ch)
+            continue
+        }
+        if ($ch -eq '.') {
+            $seg = $buf.ToString().Trim()
+            if ($seg.Length -ge 2 -and (($seg.StartsWith('"') -and $seg.EndsWith('"')) -or ($seg.StartsWith("'") -and $seg.EndsWith("'")))) {
+                $seg = $seg.Substring(1, $seg.Length - 2).Trim()
+            }
+            $segments.Add($seg)
+            [void]$buf.Clear()
+            continue
+        }
+        [void]$buf.Append($ch)
+    }
+
+    $lastSeg = $buf.ToString().Trim()
+    if ($lastSeg.Length -ge 2 -and (($lastSeg.StartsWith('"') -and $lastSeg.EndsWith('"')) -or ($lastSeg.StartsWith("'") -and $lastSeg.EndsWith("'")))) {
+        $lastSeg = $lastSeg.Substring(1, $lastSeg.Length - 2).Trim()
+    }
+    $segments.Add($lastSeg)
+
+    return ,($segments.ToArray())
+}
+
+function Update-TomlMultilineState {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Line,
+        [AllowNull()][string]$CurrentDelim
+    )
+
+    $delim = $CurrentDelim
+    $inSingleLine = [char]0
+    $escaped = $false
+    $len = $Line.Length
+    $i = 0
+
+    while ($i -lt $len) {
+        if ($null -ne $delim) {
+            $qChar = $delim[0]
+            $ch = $Line[$i]
+            if ($qChar -eq '"' -and $escaped) {
+                $escaped = $false
+                $i++
+                continue
+            }
+            if ($qChar -eq '"' -and $ch -eq '\') {
+                $escaped = $true
+                $i++
+                continue
+            }
+            if (($i + 2) -lt $len -and $Line.Substring($i, 3) -eq $delim) {
+                $extra = 0
+                while ($extra -lt 2 -and ($i + 3 + $extra) -lt $len -and $Line[$i + 3 + $extra] -eq $qChar) {
+                    $extra++
+                }
+                $delim = $null
+                $escaped = $false
+                $i += 3 + $extra
+                continue
+            }
+            $i++
+            continue
+        }
+
+        $ch = $Line[$i]
+        if ($inSingleLine -ne [char]0) {
+            if ($inSingleLine -eq '"' -and $escaped) {
+                $escaped = $false
+                $i++
+                continue
+            }
+            if ($inSingleLine -eq '"' -and $ch -eq '\') {
+                $escaped = $true
+                $i++
+                continue
+            }
+            if ($ch -eq $inSingleLine) {
+                $inSingleLine = [char]0
+            }
+            $i++
+            continue
+        }
+
+        if ($ch -eq '#') {
+            break
+        }
+        if (($i + 2) -lt $len) {
+            $tri = $Line.Substring($i, 3)
+            if ($tri -eq '"""' -or $tri -eq "'''") {
+                $delim = $tri
+                $escaped = $false
+                $i += 3
+                continue
+            }
+        }
+        if ($ch -eq '"' -or $ch -eq "'") {
+            $inSingleLine = $ch
+            $escaped = $false
+            $i++
+            continue
+        }
+        $i++
+    }
+
+    return $delim
+}
+
 function Build-UpdatedCodexToml {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -301,20 +524,29 @@ function Build-UpdatedCodexToml {
         }
     }
 
-    # Remove any prior [mcp_servers.gsdoc] or [mcp_servers.gsdoc.env] sections cleanly (idempotent)
+    # Remove any prior [mcp_servers.gsdoc] or [mcp_servers.gsdoc.*] sections cleanly (idempotent),
+    # tracking multi-line """ / ''' strings so bracketed text inside strings is never modified.
     $keptLines = New-Object System.Collections.Generic.List[string]
     $skipping = $false
+    $multilineDelim = $null
     foreach ($line in $existingLines) {
-        $trimmed = $line.Trim()
-        if ($trimmed -match '^\[\[?(?<header>[^\[\]]+)\]\]?\s*(#.*)?$') {
-            $header = $Matches["header"].Trim()
-            if ($header -eq "mcp_servers.gsdoc" -or $header -eq "mcp_servers.gsdoc.env") {
-                $skipping = $true
-                continue
+        if ($null -eq $multilineDelim) {
+            $trimmed = $line.Trim()
+            $headerSegs = Get-TomlHeaderSegments -TrimmedLine $trimmed
+            if ($null -ne $headerSegs) {
+                if ($headerSegs.Count -ge 2 -and $headerSegs[0] -eq "mcp_servers" -and $headerSegs[1] -eq "gsdoc") {
+                    $skipping = $true
+                    continue
+                } else {
+                    $skipping = $false
+                }
             } else {
-                $skipping = $false
+                $multilineDelim = Update-TomlMultilineState -Line $line -CurrentDelim $multilineDelim
             }
+        } else {
+            $multilineDelim = Update-TomlMultilineState -Line $line -CurrentDelim $multilineDelim
         }
+
         if (-not $skipping) {
             $keptLines.Add($line)
         }
@@ -362,7 +594,7 @@ function Apply-SafeFileWrite {
 
     if (-not $Yes) {
         $reply = Read-Host "确认写入 $TargetPath ? [y/N]"
-        if ($reply.Trim() -notmatch '^(y|yes)$') {
+        if ([string]::IsNullOrWhiteSpace($reply) -or ($reply.Trim() -notmatch '^(y|yes)$')) {
             Write-Host "[跳过] 用户取消了 $Label 配置修改。" -ForegroundColor Yellow
             return
         }
@@ -398,7 +630,7 @@ function Apply-SafeSkillCopy {
     if (-not $Yes) {
         $prompt = if ($exists) { "目标 SKILL.md 已存在，是否备份并覆盖 $TargetPath ?" } else { "确认安装 Skill 到 $TargetPath ?" }
         $reply = Read-Host "$prompt [y/N]"
-        if ($reply.Trim() -notmatch '^(y|yes)$') {
+        if ([string]::IsNullOrWhiteSpace($reply) -or ($reply.Trim() -notmatch '^(y|yes)$')) {
             Write-Host "[跳过] 用户取消了 $Label Skill 安装。" -ForegroundColor Yellow
             return
         }

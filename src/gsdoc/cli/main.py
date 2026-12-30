@@ -133,11 +133,14 @@ def _load_json_or_file(raw: str, *, label: str) -> Any:
             raise GsdocError(f"{label} 指定的 JSON 文件不存在: {file_path}", code="INPUT_NOT_FOUND")
         content = _read_text_file_auto(file_path)
     else:
-        maybe_path = normalize_win_path(text)
-        if maybe_path.exists() and maybe_path.is_file():
-            content = _read_text_file_auto(maybe_path)
-        else:
-            content = text
+        content = text
+        if text[:1] not in ("{", "[") and "\n" not in text and "\r" not in text:
+            maybe_path = normalize_win_path(text)
+            try:
+                if maybe_path.exists() and maybe_path.is_file():
+                    content = _read_text_file_auto(maybe_path)
+            except OSError:
+                pass
 
     try:
         return json.loads(content)
@@ -293,6 +296,92 @@ def _format_watermark_text(result: ActionResult) -> str:
             extra_lines.append("提示: 当前为安全预检模式（--dry-run），确认无误后请添加 --apply 执行实际清理。")
         return "\n".join(extra_lines)
     return base
+
+
+def _format_pdf_inspect_text(result: ActionResult) -> str:
+    lines = [_format_default_text(result)]
+    details = result.details or {}
+    lines.append(
+        f"页数: {details.get('page_count', 0)} | 大小: {details.get('size_bytes', 0)} 字节"
+        f" | 加密: {'是' if details.get('is_encrypted') else '否'}"
+        f" | 疑似扫描件: {'是' if details.get('likely_scanned') else '否'}"
+    )
+    if not details.get("needs_password"):
+        lines.append(
+            f"文本字符: {details.get('total_text_chars', 0)} | 图片对象: {details.get('total_images', 0)}"
+            f" | 扫描页数: {details.get('scanned_pages', 0)}"
+        )
+    meta = details.get("metadata") or {}
+    meta_parts = [f"{k}={v}" for k, v in (("title", meta.get("title")), ("author", meta.get("author"))) if v]
+    if meta_parts:
+        lines.append("元数据: " + " | ".join(meta_parts))
+    return "\n".join(lines)
+
+
+def _format_docx_inspect_text(result: ActionResult) -> str:
+    lines = [_format_default_text(result)]
+    details = result.details or {}
+    lines.append(
+        f"段落: {details.get('paragraph_count', 0)}（非空 {details.get('non_empty_paragraph_count', 0)}）"
+        f" | 字数: {details.get('total_chars', 0)}"
+        f" | 标题: {details.get('heading_count', 0)}"
+        f" | 表格: {details.get('table_count', 0)}"
+    )
+    placeholders = details.get("placeholders") or []
+    if placeholders:
+        lines.append(f"模板占位符 ({len(placeholders)} 个): " + ", ".join(f"{{{{{p}}}}}" for p in placeholders[:20]))
+        if len(placeholders) > 20:
+            lines.append(f"  ... 共 {len(placeholders)} 个占位符")
+    headings = details.get("headings") or []
+    if headings:
+        lines.append("标题大纲:")
+        for item in headings[:15]:
+            lvl = item.get("level", 1)
+            indent = "  " * max(1, int(lvl) if isinstance(lvl, int) else 1)
+            lines.append(f"{indent}- {item.get('text', '')}")
+        if len(headings) > 15:
+            lines.append(f"  ... 共 {len(headings)} 个标题")
+    return "\n".join(lines)
+
+
+def _format_xlsx_inspect_text(result: ActionResult) -> str:
+    lines = [_format_default_text(result)]
+    details = result.details or {}
+    sheet_names = details.get("sheet_names") or []
+    if sheet_names:
+        lines.append(f"工作表 ({len(sheet_names)} 个): " + ", ".join(str(s) for s in sheet_names))
+    for sheet in (details.get("sheets") or [])[:15]:
+        name = sheet.get("name", "")
+        dim = sheet.get("dimensions", "")
+        rows = sheet.get("non_empty_rows", 0)
+        formulas = sheet.get("formula_count", 0)
+        headers = sheet.get("headers") or []
+        header_preview = ", ".join(str(h) for h in headers[:8] if h is not None)
+        extra = f" | 表头: {header_preview}" if header_preview else ""
+        lines.append(f"  - {name}: 维度 {dim}, 非空行 {rows}, 公式 {formulas}{extra}")
+    return "\n".join(lines)
+
+
+def _format_pptx_inspect_text(result: ActionResult) -> str:
+    lines = [_format_default_text(result)]
+    details = result.details or {}
+    lines.append(
+        f"幻灯片: {details.get('slide_count', 0)} 页"
+        f" | 尺寸: {details.get('slide_width_inches', 0)}x{details.get('slide_height_inches', 0)} in"
+    )
+    placeholders = details.get("placeholders") or []
+    if placeholders:
+        lines.append(f"模板占位符 ({len(placeholders)} 个): " + ", ".join(f"{{{{{p}}}}}" for p in placeholders[:20]))
+    slides = details.get("slides") or []
+    if slides:
+        lines.append("页面大纲:")
+        for s in slides[:20]:
+            idx = s.get("index", "")
+            title = s.get("title") or "(无标题)"
+            lines.append(f"  {idx}. {title}")
+        if len(slides) > 20:
+            lines.append(f"  ... 共 {len(slides)} 页")
+    return "\n".join(lines)
 
 
 def _emit_result(
@@ -507,9 +596,15 @@ def cmd_config_set_vlm(
     timeout: int | None,
 ) -> None:
     def _do() -> ActionResult:
+        norm_url = base_url.strip()
+        norm_model = model.strip()
+        if not norm_url:
+            raise ValueError("base-url 不能为空白字符")
+        if not norm_model:
+            raise ValueError("model 不能为空白字符")
         cfg = load_config()
-        cfg.vlm.base_url = base_url.strip()
-        cfg.vlm.model = model.strip()
+        cfg.vlm.base_url = norm_url
+        cfg.vlm.model = norm_model
         if api_key is not None:
             cfg.vlm.api_key = api_key.strip()
         if timeout is not None:
@@ -545,7 +640,13 @@ def pdf_group(ctx: click.Context) -> None:
 @_json_option
 @click.pass_context
 def cmd_pdf_inspect(ctx: click.Context, input_path: str) -> None:
-    _run_action(ctx, "pdf_inspect", lambda: pdf_inspect(input_path), inputs=[input_path])
+    _run_action(
+        ctx,
+        "pdf_inspect",
+        lambda: pdf_inspect(input_path),
+        inputs=[input_path],
+        text_formatter=_format_pdf_inspect_text,
+    )
 
 
 @pdf_group.command(name="compress", help="多档位 PDF 压缩（lossless / balanced / extreme）")
@@ -893,6 +994,7 @@ def cmd_docx_inspect(ctx: click.Context, input_path: str, max_paragraphs: int) -
         "docx_inspect",
         lambda: docx_inspect(input_path, max_paragraphs=max_paragraphs),
         inputs=[input_path],
+        text_formatter=_format_docx_inspect_text,
     )
 
 
@@ -1040,6 +1142,7 @@ def cmd_xlsx_inspect(
         "xlsx_inspect",
         lambda: xlsx_inspect(input_path, sheet=sheet, max_rows=max_rows),
         inputs=[input_path],
+        text_formatter=_format_xlsx_inspect_text,
     )
 
 
@@ -1174,7 +1277,13 @@ def pptx_group(ctx: click.Context) -> None:
 @_json_option
 @click.pass_context
 def cmd_pptx_inspect(ctx: click.Context, input_path: str) -> None:
-    _run_action(ctx, "pptx_inspect", lambda: pptx_inspect(input_path), inputs=[input_path])
+    _run_action(
+        ctx,
+        "pptx_inspect",
+        lambda: pptx_inspect(input_path),
+        inputs=[input_path],
+        text_formatter=_format_pptx_inspect_text,
+    )
 
 
 @pptx_group.command(name="fill", help="按 JSON 数据套版填充 PPT 模板中的 {{key}} 占位符")
@@ -1283,13 +1392,20 @@ def cmd_convert(
 @click.option("--host", default="127.0.0.1", show_default=True, help="本地监听地址")
 @click.option("--port", type=int, default=None, help="监听端口（默认自动分配）")
 @click.option("--browser", is_flag=True, default=False, help="直接在系统浏览器中打开")
+@click.option("--no-browser", is_flag=True, default=False, help="仅启动本地 HTTP 服务，不打开窗口或浏览器")
 @_json_option
 @click.pass_context
-def cmd_gui(ctx: click.Context, host: str, port: int | None, browser: bool) -> None:
+def cmd_gui(
+    ctx: click.Context,
+    host: str,
+    port: int | None,
+    browser: bool,
+    no_browser: bool,
+) -> None:
     try:
         from gsdoc.gui.launcher import launch_gui
 
-        launch_gui(host=host, port=port, browser_only=browser)
+        launch_gui(host=host, port=port, browser_only=browser, no_browser=no_browser)
     except Exception as exc:
         _emit_result(ctx, error_result("gui", exc))
 
@@ -1303,7 +1419,8 @@ def cmd_mcp(ctx: click.Context) -> None:
 
         run_stdio()
     except Exception as exc:
-        _emit_result(ctx, error_result("mcp", exc))
+        click.echo(f"错误 [{type(exc).__name__}]: {exc}", err=True)
+        ctx.exit(1)
 
 
 def app_entry() -> None:

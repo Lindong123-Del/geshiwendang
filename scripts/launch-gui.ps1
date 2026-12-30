@@ -17,13 +17,20 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {
+    # Ignore in non-console hosts (e.g. Desktop shortcut / redirected handles).
+}
 
 function Normalize-WinPath {
     param([Parameter(Mandatory = $true)][string]$PathText)
     $trimmed = $PathText.Trim().Trim('"').Trim("'")
     if ($trimmed.Length -ge 2 -and $trimmed[1] -eq ':' -and [char]::IsLetter($trimmed[0])) {
         $trimmed = $trimmed.Substring(0, 1).ToUpperInvariant() + $trimmed.Substring(1)
+    }
+    while ($trimmed.Length -gt 3 -and ($trimmed.EndsWith('\') -or $trimmed.EndsWith('/'))) {
+        $trimmed = $trimmed.Substring(0, $trimmed.Length - 1)
     }
     return $trimmed
 }
@@ -109,7 +116,6 @@ foreach ($item in $ExtraArgs) {
 $startParams = @{
     FilePath         = $guiExe
     WorkingDirectory = $workDir
-    WindowStyle      = "Hidden"
 }
 if ($argList.Count -gt 0) {
     $startParams["ArgumentList"] = $argList.ToArray()

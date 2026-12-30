@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from gsdoc.config import detect_engines
 from gsdoc.security import PathGuard, resolve_output_dir, resolve_output_path
@@ -40,6 +43,7 @@ TARGET_ALIASES: dict[str, str] = {
     "png": "images",
     "jpg": "images",
     "jpeg": "images",
+    "webp": "images",
 }
 
 
@@ -67,11 +71,31 @@ def _require_libreoffice() -> str:
     return str(soffice_path)
 
 
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """在超时或异常时强制终止 LibreOffice 进程及其子进程树。"""
+    if sys.platform == "win32":
+        try:
+            tk_kwargs: dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "timeout": 10,
+                "check": False,
+            }
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                tk_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], **tk_kwargs)
+            return
+        except Exception:
+            pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
 def _run_libreoffice_to_pdf(src: Path, target_pdf: Path, *, timeout_seconds: int = 180) -> str:
     """调用 soffice --headless 在隔离 UserInstallation 下将 Office 文件转为 PDF。"""
     soffice_path = _require_libreoffice()
 
-    with tempfile.TemporaryDirectory(prefix="gsdoc_lo_") as tmp_root:
+    with tempfile.TemporaryDirectory(prefix="gsdoc_lo_", ignore_cleanup_errors=True) as tmp_root:
         tmp_root_path = Path(tmp_root)
         profile_dir = tmp_root_path / "profile"
         out_tmp_dir = tmp_root_path / "out"
@@ -95,20 +119,18 @@ def _run_libreoffice_to_pdf(src: Path, target_pdf: Path, *, timeout_seconds: int
             str(src),
         ]
 
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise GsdocError(
-                f"LibreOffice 转换超时（>{timeout_seconds}s）: {src.name}",
-                code="CONVERSION_TIMEOUT",
-                details={"timeout_seconds": timeout_seconds, "input": str(src)},
-            ) from exc
+            proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             raise GsdocError(
                 f"无法启动 LibreOffice ({soffice_path}): {exc}",
@@ -116,25 +138,44 @@ def _run_libreoffice_to_pdf(src: Path, target_pdf: Path, *, timeout_seconds: int
                 details={"soffice_path": soffice_path},
             ) from exc
 
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_process_tree(proc)
+            with contextlib.suppress(Exception):
+                proc.communicate(timeout=5)
+            raise GsdocError(
+                f"LibreOffice 转换超时（>{timeout_seconds}s）: {src.name}",
+                code="CONVERSION_TIMEOUT",
+                details={"timeout_seconds": timeout_seconds, "input": str(src)},
+            ) from exc
+
         expected_pdf = out_tmp_dir / f"{src.stem}.pdf"
         if not expected_pdf.exists():
             candidates = sorted(out_tmp_dir.glob("*.pdf"))
             expected_pdf = candidates[0] if candidates else expected_pdf
 
-        if proc.returncode != 0 or not expected_pdf.exists():
-            stderr_msg = (proc.stderr or proc.stdout or "").strip()
+        if proc.returncode != 0 or not expected_pdf.exists() or expected_pdf.stat().st_size == 0:
+            stderr_msg = (stderr or stdout or "").strip()
             raise GsdocError(
-                f"LibreOffice 转 PDF 失败 (exit={proc.returncode}): {stderr_msg or '未生成输出 PDF'}",
+                f"LibreOffice 转 PDF 失败 (exit={proc.returncode}): {stderr_msg or '未生成有效输出 PDF'}",
                 code="CONVERSION_FAILED",
                 details={
                     "returncode": proc.returncode,
-                    "stdout": (proc.stdout or "")[-1000:],
-                    "stderr": (proc.stderr or "")[-1000:],
+                    "stdout": (stdout or "")[-1000:],
+                    "stderr": (stderr or "")[-1000:],
                 },
             )
 
         target_pdf.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(expected_pdf), str(target_pdf))
+        try:
+            shutil.copy2(str(expected_pdf), str(target_pdf))
+        except PermissionError as exc:
+            raise GsdocError(
+                f"输出 PDF 文件被占用或无写入权限（请关闭正在打开该文件的程序后重试）: {target_pdf}",
+                code="OUTPUT_LOCKED",
+                details={"output": str(target_pdf), "error": str(exc)},
+            ) from exc
 
     return soffice_path
 
@@ -143,6 +184,7 @@ def office_to_pdf(
     input_path: str | Path,
     output_path: str | Path | None = None,
     *,
+    timeout_seconds: int = 180,
     force: bool = False,
     guard: PathGuard | None = None,
 ) -> ActionResult:
@@ -165,7 +207,7 @@ def office_to_pdf(
         guard=active_guard,
     )
 
-    soffice_path = _run_libreoffice_to_pdf(src, out)
+    soffice_path = _run_libreoffice_to_pdf(src, out, timeout_seconds=timeout_seconds)
 
     summary = f"Office 转 PDF 完成：{src.name} -> {out.name}（引擎: LibreOffice）"
     return ActionResult(
@@ -211,7 +253,15 @@ def _docx_to_txt(
         guard=guard,
     )
 
-    doc = docx.Document(str(src))
+    try:
+        doc = docx.Document(str(src))
+    except Exception as exc:
+        raise GsdocError(
+            f"无法打开 Word 文档（文件可能已损坏、格式不受支持或受密码加密）: {src.name} ({exc})",
+            code="INVALID_DOCUMENT",
+            details={"path": str(src), "error": str(exc)},
+        ) from exc
+
     lines: list[str] = []
     for child in doc.element.body.iterchildren():
         if child.tag == qn("w:p"):
@@ -250,30 +300,61 @@ def _pptx_to_images(
     src: Path,
     output_dir: str | Path | None,
     *,
+    fmt: str = "png",
+    timeout_seconds: int = 180,
     guard: PathGuard,
 ) -> ActionResult:
-    from gsdoc.core.pdf_ops import pdf_to_images
+    from gsdoc.core.pdf_ops import _import_fitz, _import_pil_image, pdf_to_images
+
+    # 在启动耗时的 LibreOffice 转换前，先校验 PyMuPDF（以及 webp 所需的 Pillow）已安装
+    _import_fitz()
+    if fmt == "webp":
+        _import_pil_image()
 
     out_dir = resolve_output_dir(src, output_dir, suffix="_images", guard=guard)
-    with tempfile.TemporaryDirectory(prefix="gsdoc_pptx_img_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="gsdoc_pptx_img_", ignore_cleanup_errors=True) as tmp_dir:
         tmp_pdf = Path(tmp_dir) / f"{src.stem}.pdf"
-        soffice_path = _run_libreoffice_to_pdf(src, tmp_pdf)
+        soffice_path = _run_libreoffice_to_pdf(src, tmp_pdf, timeout_seconds=timeout_seconds)
         # src 与 out_dir 均已通过 guard 校验，临时 PDF 位于系统临时目录，因此内部调用不触发白名单拦截
-        img_res = pdf_to_images(tmp_pdf, output_dir=out_dir, guard=None)
+        img_res = pdf_to_images(tmp_pdf, output_dir=out_dir, fmt=fmt, guard=None)
 
     img_res.action = "office_convert"
     img_res.inputs = [str(src)]
     img_res.input_bytes = file_size(src)
-    img_res.summary = f"PPT 转图片完成：{src.name} -> 共 {len(img_res.outputs)} 页图片（{out_dir.name}）"
+    img_res.summary = (
+        f"PPT 转图片完成：{src.name} -> 共 {len(img_res.outputs)} 页 {fmt.upper()} 图片（{out_dir.name}）"
+    )
     img_res.details = {
         **(img_res.details or {}),
         "from": src.suffix.lower(),
         "to": "images",
+        "format": fmt,
         "via": "libreoffice+pdf_to_images",
         "soffice_path": soffice_path,
         "output_dir": str(out_dir),
     }
     return img_res
+
+
+def _resolve_multifile_output_dir(
+    output_dir: str | Path | None,
+    output_path: str | Path | None,
+    *,
+    target: str,
+) -> str | Path | None:
+    """防止将带文件扩展名的 output_path 误当作多文件目标的输出目录创建（如 foo.csv/）。"""
+    if output_dir is not None and str(output_dir).strip() != "":
+        return output_dir
+    if output_path is not None and str(output_path).strip() != "":
+        p = Path(str(output_path))
+        if p.suffix and not (p.exists() and p.is_dir()):
+            raise GsdocError(
+                f"目标格式 '{target}' 可能输出多个文件，请使用 output_dir 指定输出目录，而不是带扩展名的文件路径: {output_path}",
+                code="INVALID_OUTPUT_DIR",
+                details={"target": target, "output_path": str(output_path)},
+            )
+        return output_path
+    return None
 
 
 def office_convert(
@@ -283,6 +364,7 @@ def office_convert(
     output_path: str | Path | None = None,
     output_dir: str | Path | None = None,
     mode: str = "auto",
+    timeout_seconds: int = 180,
     force: bool = False,
     guard: PathGuard | None = None,
 ) -> ActionResult:
@@ -291,20 +373,37 @@ def office_convert(
     src_ext = src.suffix.lower()
     raw_to = (to or "").strip().lower().lstrip(".")
     target = TARGET_ALIASES.get(raw_to, raw_to)
+    img_fmt = raw_to if raw_to in ("png", "jpg", "jpeg", "webp") else "png"
 
     if not target:
-        raise GsdocError("必须指定目标格式参数 to（例如 pdf / md / docx / xlsx / pptx / csv / txt / images）。", code="MISSING_TARGET")
+        raise GsdocError(
+            "必须指定目标格式参数 to（例如 pdf / md / docx / xlsx / pptx / csv / txt / images）。",
+            code="MISSING_TARGET",
+        )
 
     # 1. Office -> PDF
     if src_ext in OFFICE_TO_PDF_EXTENSIONS and target == "pdf":
-        res = office_to_pdf(src, output_path=output_path, force=force, guard=active_guard)
+        res = office_to_pdf(
+            src,
+            output_path=output_path,
+            timeout_seconds=timeout_seconds,
+            force=force,
+            guard=active_guard,
+        )
         res.details["from"] = src_ext
         res.details["to"] = "pdf"
         return res
 
     # 2. PPT / PPTX -> Images
     if src_ext in (".pptx", ".ppt") and target == "images":
-        return _pptx_to_images(src, output_dir=output_dir or output_path, guard=active_guard)
+        target_dir = _resolve_multifile_output_dir(output_dir, output_path, target=raw_to or "images")
+        return _pptx_to_images(
+            src,
+            output_dir=target_dir,
+            fmt=img_fmt,
+            timeout_seconds=timeout_seconds,
+            guard=active_guard,
+        )
 
     # 3. DOCX -> Markdown / TXT
     if src_ext == ".docx" and target == "md":
@@ -318,7 +417,7 @@ def office_convert(
     if src_ext == ".docx" and target == "txt":
         return _docx_to_txt(src, output_path=output_path, force=force, guard=active_guard)
 
-    # 4. Markdown -> DOCX / PPTX
+    # 4. Markdown -> DOCX; Markdown / JSON -> PPTX
     if src_ext in (".md", ".markdown") and target == "docx":
         from gsdoc.core.docx_ops import markdown_to_docx
 
@@ -327,7 +426,7 @@ def office_convert(
         res.details["to"] = "docx"
         return res
 
-    if src_ext in (".md", ".markdown") and target == "pptx":
+    if src_ext in (".md", ".markdown", ".json") and target == "pptx":
         from gsdoc.core.pptx_ops import pptx_from_outline
 
         res = pptx_from_outline(src, output_path=output_path, force=force, guard=active_guard)
@@ -339,7 +438,8 @@ def office_convert(
     if src_ext == ".xlsx" and target == "csv":
         from gsdoc.core.xlsx_ops import xlsx_to_csv
 
-        res = xlsx_to_csv(src, output_dir=output_dir or output_path, guard=active_guard)
+        target_dir = _resolve_multifile_output_dir(output_dir, output_path, target="csv")
+        res = xlsx_to_csv(src, output_dir=target_dir, guard=active_guard)
         res.details["from"] = src_ext
         res.details["to"] = "csv"
         return res
@@ -357,7 +457,10 @@ def office_convert(
         if target == "images":
             from gsdoc.core.pdf_ops import pdf_to_images
 
-            res = pdf_to_images(src, output_dir=output_dir or output_path, guard=active_guard)
+            target_dir = _resolve_multifile_output_dir(
+                output_dir, output_path, target=raw_to or "images"
+            )
+            res = pdf_to_images(src, output_dir=target_dir, fmt=img_fmt, guard=active_guard)
             res.details["from"] = src_ext
             res.details["to"] = "images"
             return res

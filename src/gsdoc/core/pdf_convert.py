@@ -3,19 +3,28 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
 import statistics
 import subprocess
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from gsdoc.config import detect_engines, get_models_cache_dir, load_config, normalize_win_path
+from gsdoc.config import (
+    VlmConfig,
+    detect_engines,
+    get_models_cache_dir,
+    load_config,
+    normalize_win_path,
+)
 from gsdoc.core.pdf_ops import parse_page_spec
 from gsdoc.security import PathGuard, resolve_output_path
 from gsdoc.types import ActionResult, EngineMissingError, GsdocError, file_size
@@ -23,11 +32,15 @@ from gsdoc.types import ActionResult, EngineMissingError, GsdocError, file_size
 _SUPPORTED_TARGETS = ("md", "docx", "xlsx", "txt")
 _SUPPORTED_MODES = ("auto", "fast", "ocr", "mineru", "vlm")
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
-_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
+_MD_PAGE_MARKER_RE = re.compile(r"^<!--\s*Page\s+(\d+)\s*-->$", re.IGNORECASE)
 _MD_UL_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
 _MD_OL_RE = re.compile(r"^\s*\d+[.)]\s+(.*)$")
 _MD_HR_RE = re.compile(r"^\s*([-*_])\1{2,}\s*$")
 _INVALID_SHEET_CHARS_RE = re.compile(r"[\\/*?:\[\]]")
+_XML_ILLEGAL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_OCR_MAX_DIM_PX = 4096
+_VLM_MAX_DIM_PX = 4096
 
 
 @dataclass
@@ -48,6 +61,33 @@ class _DocElement:
     y0: float = 0.0
     x0: float = 0.0
     page: int = 1
+
+
+def _sanitize_xml_text(text: str) -> str:
+    """移除 XML 1.0 非法控制字符，防止生成损坏的 DOCX / XLSX 文件。"""
+    if not text:
+        return ""
+    return _XML_ILLEGAL_CHARS_RE.sub("", text)
+
+
+@contextlib.contextmanager
+def _atomic_output_path(final_path: Path) -> Any:
+    """在目标目录中创建临时文件，正常结束后以 os.replace 原子替换目标文件。"""
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = final_path.suffix or ".tmp"
+    fd, tmp_name = tempfile.mkstemp(prefix=".gsdoc_conv_", suffix=suffix, dir=final_path.parent)
+    os.close(fd)
+    tmp_path: Path | None = Path(tmp_name)
+    try:
+        yield tmp_path
+        os.replace(tmp_path, final_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _import_fitz() -> Any:
@@ -120,19 +160,21 @@ def _init_rapidocr_engine() -> Any:
     return RapidOCR()
 
 
+def _clamped_dpi(page: Any, target_dpi: int, max_dim_px: int) -> float:
+    rect = page.rect
+    eff_dpi = float(target_dpi)
+    est_max = max(float(rect.width), float(rect.height)) * eff_dpi / 72.0
+    if est_max > max_dim_px and est_max > 0:
+        eff_dpi = max(36.0, eff_dpi * (max_dim_px / est_max))
+    return eff_dpi
+
+
 def _ocr_fitz_page(page: Any, ocr_engine: Any, *, dpi: int = 200) -> list[str]:
-    """将单页 PDF 渲染为 PNG 并使用 RapidOCR 识别，按行从上到下排序输出文本行。"""
-    pix = page.get_pixmap(dpi=dpi, alpha=False)
-    with tempfile.NamedTemporaryFile(prefix="gsdoc_ocr_", suffix=".png", delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-    try:
-        pix.save(str(tmp_path))
-        result, _ = ocr_engine(str(tmp_path))
-    finally:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    """将单页 PDF 渲染为内存 PNG 字节并使用 RapidOCR 识别，按行从上到下排序输出文本行。"""
+    eff_dpi = _clamped_dpi(page, dpi, _OCR_MAX_DIM_PX)
+    pix = page.get_pixmap(dpi=eff_dpi, alpha=False)
+    png_bytes = pix.tobytes("png")
+    result, _ = ocr_engine(png_bytes)
 
     if not result:
         return []
@@ -159,17 +201,21 @@ def _ocr_fitz_page(page: Any, ocr_engine: Any, *, dpi: int = 200) -> list[str]:
     items.sort(key=lambda t: (t[0], t[1]))
     lines: list[str] = []
     cur_line: list[tuple[float, str]] = []
-    cur_y = items[0][0]
-    line_tol = max(12.0, dpi * 0.08)
+    cur_y_sum = 0.0
+    line_tol = max(12.0, eff_dpi * 0.08)
 
     for y_c, x_l, txt in items:
-        if abs(y_c - cur_y) <= line_tol:
+        if not cur_line:
+            cur_line = [(x_l, txt)]
+            cur_y_sum = y_c
+        elif abs(y_c - (cur_y_sum / len(cur_line))) <= line_tol:
             cur_line.append((x_l, txt))
+            cur_y_sum += y_c
         else:
             cur_line.sort(key=lambda pair: pair[0])
             lines.append(" ".join(t for _, t in cur_line))
             cur_line = [(x_l, txt)]
-            cur_y = y_c
+            cur_y_sum = y_c
     if cur_line:
         cur_line.sort(key=lambda pair: pair[0])
         lines.append(" ".join(t for _, t in cur_line))
@@ -275,17 +321,22 @@ def _extract_structured_page_elements(
         bbox = block.get("bbox")
         if not bbox or len(bbox) != 4:
             continue
-        x0, y0, x1, y1 = (float(v) for v in bbox)
-        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
-        if table_bboxes and _point_in_any_bbox(cx, cy, table_bboxes):
-            continue
+        bx0, by0, _, _ = (float(v) for v in bbox)
 
         line_texts: list[str] = []
         block_max_size = 0.0
         bold_chars = 0
         total_chars = 0
+        kept_y0: float | None = None
+        kept_x0: float | None = None
 
         for line in block.get("lines", []):
+            line_bbox = line.get("bbox")
+            if table_bboxes and line_bbox and len(line_bbox) == 4:
+                lx0, ly0, lx1, ly1 = (float(v) for v in line_bbox)
+                if _point_in_any_bbox((lx0 + lx1) / 2.0, (ly0 + ly1) / 2.0, table_bboxes):
+                    continue
+
             parts: list[str] = []
             for span in line.get("spans", []):
                 st = str(span.get("text") or "")
@@ -297,7 +348,11 @@ def _extract_structured_page_elements(
                     block_max_size = sz
                 flags = int(span.get("flags", 0))
                 font_name = str(span.get("font", "")).lower()
-                is_bold = bool(flags & 16) or ("bold" in font_name) or ("hei" in font_name)
+                is_bold = (
+                    bool(flags & 16)
+                    or ("bold" in font_name)
+                    or ("hei" in font_name and "yahei" not in font_name)
+                )
                 n_chars = len(st.strip())
                 total_chars += n_chars
                 if is_bold:
@@ -305,22 +360,31 @@ def _extract_structured_page_elements(
             joined_line = "".join(parts).strip()
             if joined_line:
                 line_texts.append(joined_line)
+                if line_bbox and len(line_bbox) == 4:
+                    ly0_val = float(line_bbox[1])
+                    lx0_val = float(line_bbox[0])
+                    if kept_y0 is None or ly0_val < kept_y0:
+                        kept_y0 = ly0_val
+                    if kept_x0 is None or lx0_val < kept_x0:
+                        kept_x0 = lx0_val
 
         full_text = "\n".join(line_texts).strip()
         if not full_text:
             continue
 
+        el_y0 = kept_y0 if kept_y0 is not None else by0
+        el_x0 = kept_x0 if kept_x0 is not None else bx0
         single_line = len(line_texts) == 1 and len(full_text) <= 120
         mostly_bold = total_chars > 0 and (bold_chars / total_chars >= 0.7)
 
         if single_line and block_max_size >= body_size * 1.40:
-            elements.append(_DocElement(kind="heading", text=full_text, level=1, y0=y0, x0=x0, page=page_no))
+            elements.append(_DocElement(kind="heading", text=full_text, level=1, y0=el_y0, x0=el_x0, page=page_no))
         elif single_line and block_max_size >= body_size * 1.20:
-            elements.append(_DocElement(kind="heading", text=full_text, level=2, y0=y0, x0=x0, page=page_no))
+            elements.append(_DocElement(kind="heading", text=full_text, level=2, y0=el_y0, x0=el_x0, page=page_no))
         elif single_line and block_max_size >= body_size * 1.08 and mostly_bold:
-            elements.append(_DocElement(kind="heading", text=full_text, level=3, y0=y0, x0=x0, page=page_no))
+            elements.append(_DocElement(kind="heading", text=full_text, level=3, y0=el_y0, x0=el_x0, page=page_no))
         else:
-            elements.append(_DocElement(kind="paragraph", text=full_text, y0=y0, x0=x0, page=page_no))
+            elements.append(_DocElement(kind="paragraph", text=full_text, y0=el_y0, x0=el_x0, page=page_no))
 
     for tab in page_tables:
         elements.append(
@@ -372,10 +436,13 @@ def _elements_to_markdown(elements: list[_DocElement]) -> str:
 
 
 def _strip_inline_md(text: str) -> str:
+    """安全剥离行内 Markdown 语法，保护 snake_case 标识符与数学乘号 `a * b * c`。"""
     s = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
-    s = re.sub(r"(\*\*|__)(.*?)\1", r"\2", s)
-    s = re.sub(r"(\*|_)(.*?)\1", r"\2", s)
+    s = re.sub(r"\*\*(?=\S)([^\n]+?)(?<=\S)\*\*", r"\1", s)
+    s = re.sub(r"(?<!\w)__(?=\S)([^\n]+?)(?<=\S)__(?!\w)", r"\1", s)
+    s = re.sub(r"(?<!\*)\*(?=\S)(?!\*)([^\n*]+?)(?<=\S)\*(?!\*)", r"\1", s)
+    s = re.sub(r"(?<!\w)_(?=\S)([^\n_]+?)(?<=\S)_(?!\w)", r"\1", s)
     s = re.sub(r"`([^`]+)`", r"\1", s)
     return s.replace("<br>", " ").strip()
 
@@ -387,9 +454,11 @@ def _elements_to_txt(elements: list[_DocElement]) -> str:
             lines = ["\t".join(c.replace("\n", " ").strip() for c in row) for row in el.rows]
             blocks.append("\n".join(lines))
         elif el.kind == "list_item":
-            blocks.append(f"- {_strip_inline_md(el.text)}")
+            text = el.text.strip()
+            if text:
+                blocks.append(f"- {text}")
         else:
-            cleaned = _strip_inline_md(el.text)
+            cleaned = el.text.strip()
             if cleaned:
                 blocks.append(cleaned)
     return "\n\n".join(blocks).strip() + ("\n" if blocks else "")
@@ -400,7 +469,13 @@ def _split_md_table_row(line: str) -> list[str]:
     if stripped.startswith("|"):
         stripped = stripped[1:]
     if stripped.endswith("|"):
-        stripped = stripped[:-1]
+        bs_count = 0
+        pos = len(stripped) - 2
+        while pos >= 0 and stripped[pos] == "\\":
+            bs_count += 1
+            pos -= 1
+        if bs_count % 2 == 0:
+            stripped = stripped[:-1]
     cells = [c.replace("\\|", "|").replace("<br>", "\n").strip() for c in re.split(r"(?<!\\)\|", stripped)]
     return cells
 
@@ -412,12 +487,13 @@ def _parse_markdown_to_elements(md_text: str) -> list[_DocElement]:
     para_buf: list[str] = []
     in_code_fence = False
     code_buf: list[str] = []
+    current_page = 0
 
     def _flush_para() -> None:
         if para_buf:
-            text = "\n".join(para_buf).strip()
+            text = _strip_inline_md("\n".join(para_buf))
             if text:
-                elements.append(_DocElement(kind="paragraph", text=text))
+                elements.append(_DocElement(kind="paragraph", text=text, page=current_page))
             para_buf.clear()
 
     idx = 0
@@ -430,7 +506,7 @@ def _parse_markdown_to_elements(md_text: str) -> list[_DocElement]:
             _flush_para()
             if in_code_fence:
                 if code_buf:
-                    elements.append(_DocElement(kind="paragraph", text="\n".join(code_buf)))
+                    elements.append(_DocElement(kind="paragraph", text="\n".join(code_buf), page=current_page))
                     code_buf.clear()
                 in_code_fence = False
             else:
@@ -449,6 +525,13 @@ def _parse_markdown_to_elements(md_text: str) -> list[_DocElement]:
             continue
 
         # HTML page markers like <!-- Page 1 -->
+        m_page = _MD_PAGE_MARKER_RE.match(stripped)
+        if m_page:
+            _flush_para()
+            current_page = int(m_page.group(1))
+            idx += 1
+            continue
+
         if stripped.startswith("<!--") and stripped.endswith("-->"):
             _flush_para()
             idx += 1
@@ -458,7 +541,14 @@ def _parse_markdown_to_elements(md_text: str) -> list[_DocElement]:
         if m_head:
             _flush_para()
             lvl = len(m_head.group(1))
-            elements.append(_DocElement(kind="heading", level=lvl, text=_strip_inline_md(m_head.group(2))))
+            elements.append(
+                _DocElement(
+                    kind="heading",
+                    level=lvl,
+                    text=_strip_inline_md(m_head.group(2)),
+                    page=current_page,
+                )
+            )
             idx += 1
             continue
 
@@ -468,25 +558,50 @@ def _parse_markdown_to_elements(md_text: str) -> list[_DocElement]:
             header_cells = _split_md_table_row(line)
             rows: list[list[str]] = [header_cells]
             idx += 2  # skip header + separator
-            while idx < n and "|" in lines[idx] and lines[idx].strip():
-                rows.append(_split_md_table_row(lines[idx]))
+            while idx < n:
+                row_line = lines[idx]
+                row_stripped = row_line.strip()
+                if (
+                    not row_stripped
+                    or "|" not in row_line
+                    or row_stripped.startswith("```")
+                    or _MD_HEADING_RE.match(row_stripped)
+                    or _MD_HR_RE.match(row_stripped)
+                    or (row_stripped.startswith("<!--") and row_stripped.endswith("-->"))
+                ):
+                    break
+                rows.append(_split_md_table_row(row_line))
                 idx += 1
             cleaned = _clean_table_rows(rows)
             if cleaned:
-                elements.append(_DocElement(kind="table", rows=cleaned))
+                elements.append(_DocElement(kind="table", rows=cleaned, page=current_page))
             continue
 
         m_ul = _MD_UL_RE.match(line)
         if m_ul:
             _flush_para()
-            elements.append(_DocElement(kind="list_item", ordered=False, text=_strip_inline_md(m_ul.group(1))))
+            elements.append(
+                _DocElement(
+                    kind="list_item",
+                    ordered=False,
+                    text=_strip_inline_md(m_ul.group(1)),
+                    page=current_page,
+                )
+            )
             idx += 1
             continue
 
         m_ol = _MD_OL_RE.match(line)
         if m_ol:
             _flush_para()
-            elements.append(_DocElement(kind="list_item", ordered=True, text=_strip_inline_md(m_ol.group(1))))
+            elements.append(
+                _DocElement(
+                    kind="list_item",
+                    ordered=True,
+                    text=_strip_inline_md(m_ol.group(1)),
+                    page=current_page,
+                )
+            )
             idx += 1
             continue
 
@@ -495,53 +610,66 @@ def _parse_markdown_to_elements(md_text: str) -> list[_DocElement]:
 
     _flush_para()
     if code_buf:
-        elements.append(_DocElement(kind="paragraph", text="\n".join(code_buf)))
+        elements.append(_DocElement(kind="paragraph", text="\n".join(code_buf), page=current_page))
     return elements
 
 
-def _set_docx_cjk_font(style_or_run: Any, font_name: str = "微软雅黑") -> None:
-    from docx.oxml import OxmlElement  # type: ignore[import-not-found]
-    from docx.oxml.ns import qn  # type: ignore[import-not-found]
+def _set_docx_cjk_font(
+    style_or_run: Any,
+    font_name: str = "微软雅黑",
+    *,
+    oxml_element: Any | None = None,
+    qn_fn: Any | None = None,
+) -> None:
+    if oxml_element is None or qn_fn is None:
+        from docx.oxml import OxmlElement  # type: ignore[import-not-found]
+        from docx.oxml.ns import qn  # type: ignore[import-not-found]
+
+        oxml_element = OxmlElement
+        qn_fn = qn
 
     style_or_run.font.name = font_name
     rpr = style_or_run._element.get_or_add_rPr()
-    rfonts = rpr.find(qn("w:rFonts"))
+    rfonts = rpr.find(qn_fn("w:rFonts"))
     if rfonts is None:
-        rfonts = OxmlElement("w:rFonts")
+        rfonts = oxml_element("w:rFonts")
         rpr.insert(0, rfonts)
-    rfonts.set(qn("w:eastAsia"), font_name)
-    rfonts.set(qn("w:ascii"), font_name)
-    rfonts.set(qn("w:hAnsi"), font_name)
+    rfonts.set(qn_fn("w:eastAsia"), font_name)
+    rfonts.set(qn_fn("w:ascii"), font_name)
+    rfonts.set(qn_fn("w:hAnsi"), font_name)
 
 
 def _write_docx_from_elements(elements: list[_DocElement], out_path: Path) -> None:
     docx_mod = _import_docx()
+    from docx.oxml import OxmlElement  # type: ignore[import-not-found]
+    from docx.oxml.ns import qn  # type: ignore[import-not-found]
     from docx.shared import Pt  # type: ignore[import-not-found]
 
     doc = docx_mod.Document()
     normal_style = doc.styles["Normal"]
-    _set_docx_cjk_font(normal_style, "微软雅黑")
+    _set_docx_cjk_font(normal_style, "微软雅黑", oxml_element=OxmlElement, qn_fn=qn)
     normal_style.font.size = Pt(10.5)
 
     for lvl in range(1, 5):
         style_name = f"Heading {lvl}"
         if style_name in doc.styles:
-            _set_docx_cjk_font(doc.styles[style_name], "微软雅黑")
+            _set_docx_cjk_font(doc.styles[style_name], "微软雅黑", oxml_element=OxmlElement, qn_fn=qn)
 
     for el in elements:
         if el.kind == "heading":
             lvl = max(1, min(4, el.level))
-            p = doc.add_heading(_strip_inline_md(el.text), level=lvl)
+            p = doc.add_heading(_sanitize_xml_text(el.text), level=lvl)
             for run in p.runs:
-                _set_docx_cjk_font(run, "微软雅黑")
+                _set_docx_cjk_font(run, "微软雅黑", oxml_element=OxmlElement, qn_fn=qn)
         elif el.kind == "list_item":
+            clean_text = _sanitize_xml_text(el.text)
             style_name = "List Number" if el.ordered else "List Bullet"
             try:
-                p = doc.add_paragraph(_strip_inline_md(el.text), style=style_name)
+                p = doc.add_paragraph(clean_text, style=style_name)
             except KeyError:
-                p = doc.add_paragraph(f"• {_strip_inline_md(el.text)}")
+                p = doc.add_paragraph(f"• {clean_text}")
             for run in p.runs:
-                _set_docx_cjk_font(run, "微软雅黑")
+                _set_docx_cjk_font(run, "微软雅黑", oxml_element=OxmlElement, qn_fn=qn)
         elif el.kind == "table" and el.rows:
             n_rows = len(el.rows)
             n_cols = max(len(r) for r in el.rows)
@@ -550,24 +678,26 @@ def _write_docx_from_elements(elements: list[_DocElement], out_path: Path) -> No
                 table.style = "Table Grid"
             except KeyError:
                 pass
-            for r_idx, row in enumerate(el.rows):
-                for c_idx in range(n_cols):
-                    cell_text = row[c_idx] if c_idx < len(row) else ""
-                    cell = table.cell(r_idx, c_idx)
+            for r_idx, (row, tr) in enumerate(zip(el.rows, table.rows, strict=False)):
+                tr_cells = tr.cells
+                for c_idx in range(min(n_cols, len(tr_cells))):
+                    cell_text = _sanitize_xml_text(row[c_idx]) if c_idx < len(row) else ""
+                    cell = tr_cells[c_idx]
                     cell.text = cell_text
                     for p in cell.paragraphs:
                         for run in p.runs:
-                            _set_docx_cjk_font(run, "微软雅黑")
+                            _set_docx_cjk_font(run, "微软雅黑", oxml_element=OxmlElement, qn_fn=qn)
                             if r_idx == 0:
                                 run.bold = True
         else:
-            text = _strip_inline_md(el.text)
+            text = _sanitize_xml_text(el.text)
             if text:
                 p = doc.add_paragraph(text)
                 for run in p.runs:
-                    _set_docx_cjk_font(run, "微软雅黑")
+                    _set_docx_cjk_font(run, "微软雅黑", oxml_element=OxmlElement, qn_fn=qn)
 
-    doc.save(str(out_path))
+    with _atomic_output_path(out_path) as tmp_out:
+        doc.save(str(tmp_out))
 
 
 def _display_width_cjk(text: str) -> float:
@@ -588,7 +718,11 @@ def _stitch_continuous_tables(tables: list[_ExtractedTable]) -> list[tuple[str, 
         if stitched:
             prev = stitched[-1]
             same_cols = cols >= 2 and cols == prev["cols"]
-            adjacent_page = tab.page == prev["last_page"] + 1
+            adjacent_page = (
+                tab.page > 0
+                and prev["last_page"] > 0
+                and tab.page == prev["last_page"] + 1
+            )
             same_header = same_cols and tab.rows[0] == prev["rows"][0]
             near_boundary = (
                 tab.page_height > 0
@@ -618,20 +752,35 @@ def _stitch_continuous_tables(tables: list[_ExtractedTable]) -> list[tuple[str, 
     result: list[tuple[str, list[list[str]]]] = []
     used_names: set[str] = set()
     for idx, item in enumerate(stitched, start=1):
-        p_tag = (
-            f"P{item['first_page']}"
-            if item["first_page"] == item["last_page"]
-            else f"P{item['first_page']}-{item['last_page']}"
-        )
-        raw_name = _INVALID_SHEET_CHARS_RE.sub("_", f"Table_{idx}_{p_tag}")[:31]
+        if item["first_page"] <= 0:
+            base_name = f"Table_{idx}"
+        elif item["first_page"] == item["last_page"]:
+            base_name = f"Table_{idx}_P{item['first_page']}"
+        else:
+            base_name = f"Table_{idx}_P{item['first_page']}-{item['last_page']}"
+        raw_name = _INVALID_SHEET_CHARS_RE.sub("_", base_name)[:31]
         sheet_name = raw_name
         suffix = 2
         while sheet_name in used_names:
-            sheet_name = f"{raw_name[:28]}_{suffix}"
+            suffix_str = f"_{suffix}"
+            sheet_name = f"{raw_name[: 31 - len(suffix_str)]}{suffix_str}"
             suffix += 1
         used_names.add(sheet_name)
         result.append((sheet_name, item["rows"]))
     return result
+
+
+def _set_safe_xlsx_cell(ws: Any, row_idx: int, col_idx: int, raw_val: Any) -> Any:
+    """安全写入单元格：清除 XML 非法控制字符，并以纯文本类型写入 '=' 开头的内容防止公式注入/损坏。"""
+    cell = ws.cell(row=row_idx, column=col_idx)
+    if isinstance(raw_val, str):
+        clean_val = _sanitize_xml_text(raw_val)
+        cell.value = clean_val
+        if clean_val.startswith("="):
+            cell.data_type = "s"
+    else:
+        cell.value = raw_val
+    return cell
 
 
 def _write_xlsx_from_tables(
@@ -665,17 +814,18 @@ def _write_xlsx_from_tables(
             cell.fill = header_fill
             cell.border = cell_border
             cell.alignment = Alignment(vertical="center", wrap_text=True)
-        for p_no, line in fallback_lines:
-            ws.append([p_no, line])
-        for row in ws.iter_rows(min_row=2):
-            for cell in row:
+        for r_idx, (p_no, line) in enumerate(fallback_lines, start=2):
+            c_page = _set_safe_xlsx_cell(ws, r_idx, 1, p_no)
+            c_text = _set_safe_xlsx_cell(ws, r_idx, 2, line)
+            for cell in (c_page, c_text):
                 cell.font = body_font
                 cell.border = cell_border
                 cell.alignment = Alignment(vertical="top", wrap_text=True)
         ws.column_dimensions["A"].width = 10
         ws.column_dimensions["B"].width = 60
         ws.freeze_panes = "A2"
-        wb.save(str(out_path))
+        with _atomic_output_path(out_path) as tmp_out:
+            wb.save(str(tmp_out))
         return 0
 
     wb.remove(default_ws)
@@ -683,15 +833,15 @@ def _write_xlsx_from_tables(
         ws = wb.create_sheet(title=sheet_name)
         col_widths: dict[int, float] = {}
         for r_idx, row in enumerate(rows, start=1):
-            ws.append(row)
             for c_idx, val in enumerate(row, start=1):
-                cell = ws.cell(row=r_idx, column=c_idx)
+                cell = _set_safe_xlsx_cell(ws, r_idx, c_idx, val)
                 cell.font = header_font if r_idx == 1 else body_font
                 if r_idx == 1:
                     cell.fill = header_fill
                 cell.border = cell_border
                 cell.alignment = Alignment(vertical="center", wrap_text=True)
-                max_line_w = max((_display_width_cjk(line) for line in str(val).split("\n")), default=0.0)
+                clean_str = _sanitize_xml_text(str(val))
+                max_line_w = max((_display_width_cjk(line) for line in clean_str.split("\n")), default=0.0)
                 if max_line_w > col_widths.get(c_idx, 0.0):
                     col_widths[c_idx] = max_line_w
 
@@ -700,22 +850,40 @@ def _write_xlsx_from_tables(
             ws.column_dimensions[letter].width = max(10.0, min(50.0, round(width + 4.0, 1)))
         ws.freeze_panes = "A2"
 
-    wb.save(str(out_path))
+    with _atomic_output_path(out_path) as tmp_out:
+        wb.save(str(tmp_out))
     return len(stitched)
 
 
-def _call_vlm_for_page(png_bytes: bytes, page_no: int) -> str:
+def _call_vlm_for_page(
+    img_bytes: bytes,
+    page_no: int,
+    *,
+    vlm_cfg: VlmConfig | None = None,
+    mime_type: str | None = None,
+) -> str:
     """使用标准库 urllib.request 调用 OpenAI 兼容 /chat/completions 接口还原页面为 Markdown。"""
-    vlm = load_config().effective_vlm()
+    vlm = vlm_cfg if vlm_cfg is not None else load_config().effective_vlm()
     if not vlm.is_configured():
         raise EngineMissingError(
             "未配置 BYOK 视觉大模型（请设置环境变量 GSDOC_VLM_BASE_URL / GSDOC_VLM_MODEL 或在 ~/.gsdoc/config.json 中配置 vlm）",
             details={"engine": "vlm_byok"},
         )
 
-    base = vlm.base_url.rstrip("/")
+    base = vlm.base_url.strip().rstrip("/")
     endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-    b64_png = base64.b64encode(png_bytes).decode("ascii")
+    parsed_url = urllib.parse.urlparse(endpoint)
+    if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.netloc:
+        raise GsdocError(
+            f"VLM 接口地址必须为有效的 http:// 或 https:// URL: {vlm.base_url}",
+            code="VLM_INVALID_URL",
+            details={"base_url": vlm.base_url},
+        )
+
+    resolved_mime = mime_type
+    if not resolved_mime:
+        resolved_mime = "image/png" if img_bytes.startswith(b"\x89PNG") else "image/jpeg"
+    b64_img = base64.b64encode(img_bytes).decode("ascii")
 
     payload = {
         "model": vlm.model,
@@ -734,7 +902,7 @@ def _call_vlm_for_page(png_bytes: bytes, page_no: int) -> str:
                     {"type": "text", "text": f"请还原第 {page_no} 页的全部内容为 Markdown："},
                     {
                         "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{b64_png}"},
+                        "image_url": {"url": f"data:{resolved_mime};base64,{b64_img}"},
                     },
                 ],
             },
@@ -746,27 +914,38 @@ def _call_vlm_for_page(png_bytes: bytes, page_no: int) -> str:
     if vlm.api_key:
         headers["Authorization"] = f"Bearer {vlm.api_key}"
 
-    req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=vlm.timeout_seconds) as resp:
-            raw_resp = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        err_body = ""
+    retry_statuses = {429, 502, 503, 504}
+    max_attempts = 3
+    raw_resp = ""
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:400]
-        except Exception:
-            pass
-        raise GsdocError(
-            f"VLM 接口 HTTP 错误 ({exc.code}): {err_body or exc.reason}",
-            code="VLM_HTTP_ERROR",
-            details={"status": exc.code, "endpoint": endpoint},
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise GsdocError(
-            f"VLM 接口网络请求失败: {exc}",
-            code="VLM_NETWORK_ERROR",
-            details={"endpoint": endpoint},
-        ) from exc
+            with urllib.request.urlopen(req, timeout=vlm.timeout_seconds) as resp:
+                raw_resp = resp.read().decode("utf-8", errors="replace")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in retry_statuses and attempt < max_attempts - 1:
+                time.sleep(1.0 * (2**attempt))
+                continue
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+            except Exception:
+                pass
+            raise GsdocError(
+                f"VLM 接口 HTTP 错误 ({exc.code}): {err_body or exc.reason}",
+                code="VLM_HTTP_ERROR",
+                details={"status": exc.code, "endpoint": endpoint},
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt < max_attempts - 1:
+                time.sleep(1.0 * (2**attempt))
+                continue
+            raise GsdocError(
+                f"VLM 接口网络请求失败: {exc}",
+                code="VLM_NETWORK_ERROR",
+                details={"endpoint": endpoint},
+            ) from exc
 
     try:
         data = json.loads(raw_resp)
@@ -790,16 +969,23 @@ def _call_vlm_for_page(png_bytes: bytes, page_no: int) -> str:
     return text
 
 
-def _run_mineru_to_markdown(src: Path, indices: list[int], total_pages: int) -> str:
+def _run_mineru_to_markdown(
+    src: Path,
+    indices: list[int],
+    total_pages: int,
+    *,
+    mineru_bin: str | None = None,
+) -> str:
     """调用本地 MinerU CLI 提取 Markdown。"""
-    mineru_info = detect_engines().get("mineru", {})
-    if not mineru_info.get("available") or not mineru_info.get("path"):
-        raise EngineMissingError(
-            "未检测到本地 MinerU CLI，无法使用 mode='mineru'。请先安装: uv pip install mineru",
-            details={"engine": "mineru", "install_hint": "uv pip install mineru"},
-        )
+    if not mineru_bin:
+        mineru_info = detect_engines().get("mineru", {})
+        if not mineru_info.get("available") or not mineru_info.get("path"):
+            raise EngineMissingError(
+                "未检测到本地 MinerU CLI，无法使用 mode='mineru'。请先安装: uv pip install mineru",
+                details={"engine": "mineru", "install_hint": "uv pip install mineru"},
+            )
+        mineru_bin = str(mineru_info["path"])
 
-    mineru_bin = str(mineru_info["path"])
     with tempfile.TemporaryDirectory(prefix="gsdoc_mineru_") as tmp_str:
         tmp_dir = Path(tmp_str)
         work_pdf = src
@@ -820,7 +1006,17 @@ def _run_mineru_to_markdown(src: Path, indices: list[int], total_pages: int) -> 
         out_dir = tmp_dir / "mineru_out"
         out_dir.mkdir(parents=True, exist_ok=True)
         cmd = [mineru_bin, "-p", str(work_pdf), "-o", str(out_dir)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+        run_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 600,
+            "check": False,
+        }
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        proc = subprocess.run(cmd, **run_kwargs)
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or "").strip()[:400]
             raise GsdocError(
@@ -831,7 +1027,13 @@ def _run_mineru_to_markdown(src: Path, indices: list[int], total_pages: int) -> 
         md_files = sorted(out_dir.rglob("*.md"))
         if not md_files:
             raise GsdocError("MinerU 执行完成，但未在输出目录中找到 Markdown 文件", code="MINERU_NO_OUTPUT")
-        return md_files[0].read_text(encoding="utf-8", errors="replace")
+        target_stems = {work_pdf.stem.lower(), src.stem.lower()}
+        exact_matches = [p for p in md_files if p.stem.lower() in target_stems]
+        if exact_matches:
+            chosen_md = max(exact_matches, key=file_size)
+        else:
+            chosen_md = max(md_files, key=file_size)
+        return chosen_md.read_text(encoding="utf-8", errors="replace")
 
 
 def _write_from_markdown(
@@ -842,13 +1044,15 @@ def _write_from_markdown(
 ) -> dict[str, Any]:
     """将 Markdown 内容写出为 md / txt / docx / xlsx。"""
     if target == "md":
-        out_path.write_text(md_text.rstrip() + "\n", encoding="utf-8")
+        with _atomic_output_path(out_path) as tmp_out:
+            tmp_out.write_text(md_text.rstrip() + "\n", encoding="utf-8")
         return {"format": "md"}
 
     elements = _parse_markdown_to_elements(md_text)
     if target == "txt":
         txt_out = _elements_to_txt(elements)
-        out_path.write_text(txt_out, encoding="utf-8")
+        with _atomic_output_path(out_path) as tmp_out:
+            tmp_out.write_text(txt_out, encoding="utf-8")
         return {"format": "txt"}
 
     if target == "docx":
@@ -857,14 +1061,23 @@ def _write_from_markdown(
 
     if target == "xlsx":
         md_tables = [
-            _ExtractedTable(page=idx + 1, rows=el.rows)
-            for idx, el in enumerate(el for el in elements if el.kind == "table")
+            _ExtractedTable(page=el.page, rows=el.rows)
+            for el in elements
+            if el.kind == "table"
         ]
-        fallback_lines = [
-            (1, line)
-            for line in _elements_to_txt(elements).splitlines()
-            if line.strip()
-        ]
+        fallback_lines: list[tuple[int, str]] = []
+        for el in elements:
+            p_no = el.page if el.page > 0 else 1
+            if el.kind == "table":
+                for row in el.rows:
+                    line = "\t".join(c.replace("\n", " ").strip() for c in row).strip()
+                    if line:
+                        fallback_lines.append((p_no, line))
+            else:
+                for line in el.text.splitlines():
+                    s_line = line.strip()
+                    if s_line:
+                        fallback_lines.append((p_no, s_line))
         sheet_count = _write_xlsx_from_tables(md_tables, fallback_lines, out_path, warnings)
         return {"format": "xlsx", "table_sheets": sheet_count}
 
@@ -905,6 +1118,8 @@ def pdf_convert(
     warnings: list[str] = []
 
     # 预先校验 VLM / MinerU 配置，避免做无用功
+    vlm_cfg: VlmConfig | None = None
+    mineru_bin: str | None = None
     if norm_mode == "vlm":
         vlm_cfg = load_config().effective_vlm()
         if not vlm_cfg.is_configured():
@@ -914,24 +1129,30 @@ def pdf_convert(
             )
     elif norm_mode == "mineru":
         mineru_info = detect_engines().get("mineru", {})
-        if not mineru_info.get("available"):
+        if not mineru_info.get("available") or not mineru_info.get("path"):
             raise EngineMissingError(
                 "未检测到本地 MinerU CLI，无法使用 mode='mineru'。请先安装: uv pip install mineru",
                 details={"engine": "mineru", "install_hint": "uv pip install mineru"},
             )
+        mineru_bin = str(mineru_info["path"])
 
     fitz = _import_fitz()
     doc = fitz.open(str(src))
+    plumber_opened = False
     try:
+        if not getattr(doc, "is_pdf", True):
+            raise GsdocError(f"输入文件不是有效的 PDF 文档: {src.name}", code="INVALID_PDF")
         if doc.needs_pass:
             raise GsdocError("该 PDF 已加密需要密码，请先使用 pdf_protect 解密后再转换", code="PDF_ENCRYPTED")
         total_pages = int(doc.page_count)
+        if total_pages == 0:
+            raise GsdocError(f"输入 PDF 没有任何页面: {src.name}", code="EMPTY_PDF")
         indices = parse_page_spec(pages, total_pages) if (pages and pages.strip()) else list(range(total_pages))
 
         # Branch A: MinerU 模式
         if norm_mode == "mineru":
             doc.close()
-            md_text = _run_mineru_to_markdown(src, indices, total_pages)
+            md_text = _run_mineru_to_markdown(src, indices, total_pages, mineru_bin=mineru_bin)
             write_meta = _write_from_markdown(md_text, norm_to, out_path, warnings)
             out_bytes = file_size(out_path)
             return ActionResult(
@@ -955,12 +1176,24 @@ def pdf_convert(
 
         # Branch B: BYOK VLM 模式
         if norm_mode == "vlm":
+            assert vlm_cfg is not None
             page_markdowns: list[str] = []
             for idx in indices:
                 page = doc.load_page(idx)
-                pix = page.get_pixmap(dpi=150, alpha=False)
-                png_bytes = pix.tobytes("png")
-                md_page = _call_vlm_for_page(png_bytes, idx + 1)
+                vlm_dpi = _clamped_dpi(page, 150, _VLM_MAX_DIM_PX)
+                pix = page.get_pixmap(dpi=vlm_dpi, alpha=False)
+                try:
+                    img_bytes = pix.tobytes("jpeg", jpg_quality=85)
+                    mime_type = "image/jpeg"
+                except TypeError:
+                    img_bytes = pix.tobytes("png")
+                    mime_type = "image/png"
+                md_page = _call_vlm_for_page(
+                    img_bytes,
+                    idx + 1,
+                    vlm_cfg=vlm_cfg,
+                    mime_type=mime_type,
+                )
                 if len(indices) > 1:
                     page_markdowns.append(f"<!-- Page {idx + 1} -->\n{md_page}")
                 else:
@@ -980,7 +1213,7 @@ def pdf_convert(
                     "to": norm_to,
                     "mode": norm_mode,
                     "engine_used": "vlm_byok",
-                    "vlm_model": load_config().effective_vlm().model,
+                    "vlm_model": vlm_cfg.model,
                     "total_pages": total_pages,
                     "converted_pages": [i + 1 for i in indices],
                     **write_meta,
@@ -994,8 +1227,16 @@ def pdf_convert(
         if norm_mode == "ocr":
             ocr_engine = _init_rapidocr_engine()
 
-        plumber_mod = _try_import_pdfplumber()
-        plumber_pdf = plumber_mod.open(str(src)) if plumber_mod is not None else None
+        plumber_mod = None if norm_mode == "ocr" else _try_import_pdfplumber()
+        plumber_pdf: Any | None = None
+        if plumber_mod is not None:
+            try:
+                plumber_pdf = plumber_mod.open(str(src))
+                plumber_opened = True
+            except Exception as exc:
+                warnings.append(f"pdfplumber 打开失败，已自动退回 PyMuPDF 表格提取: {exc}")
+                plumber_pdf = None
+
         try:
             all_elements: list[_DocElement] = []
             all_tables: list[_ExtractedTable] = []
@@ -1059,10 +1300,12 @@ def pdf_convert(
     extra_details: dict[str, Any] = {}
     if norm_to == "md":
         md_content = _elements_to_markdown(all_elements)
-        out_path.write_text(md_content, encoding="utf-8")
+        with _atomic_output_path(out_path) as tmp_out:
+            tmp_out.write_text(md_content, encoding="utf-8")
     elif norm_to == "txt":
         txt_content = _elements_to_txt(all_elements)
-        out_path.write_text(txt_content, encoding="utf-8")
+        with _atomic_output_path(out_path) as tmp_out:
+            tmp_out.write_text(txt_content, encoding="utf-8")
     elif norm_to == "docx":
         _write_docx_from_elements(all_elements, out_path)
         extra_details["element_count"] = len(all_elements)
@@ -1072,7 +1315,7 @@ def pdf_convert(
         extra_details["table_sheets"] = sheet_count
 
     engine_used = "rapidocr" if (norm_mode == "ocr" or ocr_pages) else (
-        "pdfplumber+pymupdf" if plumber_mod is not None else "pymupdf"
+        "pdfplumber+pymupdf" if plumber_opened else "pymupdf"
     )
     out_bytes = file_size(out_path)
     return ActionResult(

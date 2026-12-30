@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-windows-portable:
     name: Build Windows 11 Portable Zip
@@ -25,14 +29,11 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "**/pyproject.toml"
 
-      - name: Sync dependencies (dev + desktop)
-        run: uv sync --extra dev --extra desktop
+      - name: Sync dependencies (dev + desktop + build)
+        run: uv sync --extra dev --extra desktop --extra build
 
       - name: Run test suite
         run: uv run pytest -v
-
-      - name: Install PyInstaller
-        run: uv pip install pyinstaller
 
       - name: Build portable Windows zip
         shell: pwsh
@@ -41,7 +42,10 @@ jobs:
       - name: Smoke test built portable bundle
         shell: pwsh
         run: |
-          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $ErrorActionPreference = "Stop"
+          try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+
+          Write-Host "=== [1/4] Smoke test: gsdoc.exe ==="
           $out = & ./dist/gsdoc/gsdoc.exe --help 2>&1
           if ($LASTEXITCODE -ne 0) {
             Write-Host "::error::gsdoc.exe --help failed (exit $LASTEXITCODE): $($out -join ' ')"
@@ -53,17 +57,134 @@ jobs:
             exit 1
           }
           $statusJson = ($statusOut -join "`n") | ConvertFrom-Json
-          if (-not $statusJson.ok) {
+          if (-not ($statusJson.ok -eq $true)) {
             Write-Host "::error::gsdoc.exe status --json returned ok=false"
             exit 1
           }
-          foreach ($f in @("gsdoc-mcp.exe", "gsdoc-gui.exe", "_internal", "configure-ai.ps1", "skills/gsdoc/SKILL.md", "README-portable.txt")) {
+          Write-Host "[OK] gsdoc.exe passed"
+
+          Write-Host "=== [2/4] Smoke test: gsdoc-mcp.exe (stdio JSON-RPC) ==="
+          $mcpExe = (Resolve-Path "./dist/gsdoc/gsdoc-mcp.exe").Path
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $mcpExe
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.CreateNoWindow = $true
+          $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+
+          $mcpProc = New-Object System.Diagnostics.Process
+          $mcpProc.StartInfo = $psi
+          [void]$mcpProc.Start()
+
+          $stdoutTask = $mcpProc.StandardOutput.ReadToEndAsync()
+          $stderrTask = $mcpProc.StandardError.ReadToEndAsync()
+
+          $rpcPayload = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0"}}}'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gsdoc_status","arguments":{}}}'
+          ) -join "`n"
+          $utf8Bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($rpcPayload + "`n")
+          $mcpProc.StandardInput.BaseStream.Write($utf8Bytes, 0, $utf8Bytes.Length)
+          $mcpProc.StandardInput.BaseStream.Flush()
+          $mcpProc.StandardInput.Close()
+
+          if (-not $mcpProc.WaitForExit(30000)) {
+            try { $mcpProc.Kill($true) } catch {}
+            Write-Host "::error::gsdoc-mcp.exe timed out during stdio JSON-RPC handshake"
+            exit 1
+          }
+          $mcpStdout = $stdoutTask.GetAwaiter().GetResult()
+          $mcpStderr = $stderrTask.GetAwaiter().GetResult()
+          if ($mcpProc.ExitCode -ne 0) {
+            Write-Host "::error::gsdoc-mcp.exe exited with code $($mcpProc.ExitCode). stderr: $($mcpStderr -replace '\r?\n', ' | ')"
+            exit 1
+          }
+          $rpcLines = @($mcpStdout -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($rpcLines.Count -lt 3) {
+            Write-Host "::error::gsdoc-mcp.exe returned $($rpcLines.Count) JSON-RPC responses (expected 3). stderr: $($mcpStderr -replace '\r?\n', ' | ')"
+            exit 1
+          }
+          $rInit = $rpcLines[0] | ConvertFrom-Json
+          $rList = $rpcLines[1] | ConvertFrom-Json
+          $rCall = $rpcLines[2] | ConvertFrom-Json
+          if ($rInit.id -ne 1 -or -not $rInit.result.serverInfo.name) {
+            Write-Host "::error::gsdoc-mcp.exe initialize handshake failed: $($rpcLines[0])"
+            exit 1
+          }
+          $toolCount = @($rList.result.tools).Count
+          if ($rList.id -ne 2 -or $toolCount -ne 9) {
+            Write-Host "::error::gsdoc-mcp.exe tools/list expected 9 tools, got $toolCount"
+            exit 1
+          }
+          if ($rCall.id -ne 3 -or $rCall.result.isError) {
+            Write-Host "::error::gsdoc-mcp.exe tools/call gsdoc_status failed: $($rpcLines[2])"
+            exit 1
+          }
+          $callPayload = $rCall.result.content[0].text | ConvertFrom-Json
+          if (-not ($callPayload.ok -eq $true)) {
+            Write-Host "::error::gsdoc-mcp.exe gsdoc_status returned ok=false: $($rCall.result.content[0].text)"
+            exit 1
+          }
+          Write-Host "[OK] gsdoc-mcp.exe passed (9 tools, gsdoc_status ok=true)"
+
+          Write-Host "=== [3/4] Smoke test: gsdoc-gui.exe (--no-browser) ==="
+          $guiExe = (Resolve-Path "./dist/gsdoc/gsdoc-gui.exe").Path
+          $guiLog = Join-Path $env:USERPROFILE ".gsdoc\gui.log"
+          $guiProc = Start-Process -FilePath $guiExe -ArgumentList @("--no-browser", "--host", "127.0.0.1", "--port", "18899") -PassThru
+          $guiReady = $false
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $deadline) {
+              if ($guiProc.HasExited) {
+                break
+              }
+              try {
+                $apiResp = Invoke-WebRequest -Uri "http://127.0.0.1:18899/api/status" -UseBasicParsing -TimeoutSec 2
+                if ($apiResp.StatusCode -eq 200) {
+                  $apiJson = $apiResp.Content | ConvertFrom-Json
+                  if ($apiJson.ok -eq $true) {
+                    $guiReady = $true
+                    break
+                  }
+                }
+              } catch {
+                Start-Sleep -Milliseconds 300
+              }
+            }
+            if (-not $guiReady) {
+              $logDetail = if (Test-Path -LiteralPath $guiLog) { Get-Content -LiteralPath $guiLog -Raw -ErrorAction SilentlyContinue } else { "(gui.log not found)" }
+              $logSingle = ([string]$logDetail -replace "`r?`n", " | ").Trim()
+              Write-Host "::error::gsdoc-gui.exe failed /api/status check (exited=$($guiProc.HasExited)). gui.log: $logSingle"
+              exit 1
+            }
+            $indexResp = Invoke-WebRequest -Uri "http://127.0.0.1:18899/" -UseBasicParsing -TimeoutSec 5
+            if ($indexResp.StatusCode -ne 200) {
+              $logDetail = if (Test-Path -LiteralPath $guiLog) { Get-Content -LiteralPath $guiLog -Raw -ErrorAction SilentlyContinue } else { "(gui.log not found)" }
+              $logSingle = ([string]$logDetail -replace "`r?`n", " | ").Trim()
+              Write-Host "::error::gsdoc-gui.exe GET / returned HTTP $($indexResp.StatusCode). gui.log: $logSingle"
+              exit 1
+            }
+            Write-Host "[OK] gsdoc-gui.exe passed (/api/status 200 ok=true, / 200)"
+          } finally {
+            if ($guiProc -and -not $guiProc.HasExited) {
+              Stop-Process -Id $guiProc.Id -Force -ErrorAction SilentlyContinue
+              try { [void]$guiProc.WaitForExit(5000) } catch {}
+            }
+          }
+
+          Write-Host "=== [4/4] Verify portable bundle files ==="
+          foreach ($f in @("gsdoc.exe", "gsdoc-mcp.exe", "gsdoc-gui.exe", "_internal", "configure-ai.ps1", "launch-gui.ps1", "skills/gsdoc/SKILL.md", "README-portable.txt")) {
             $p = Join-Path "dist/gsdoc" $f
             if (-not (Test-Path -LiteralPath $p)) {
               Write-Host "::error::Missing expected portable bundle item: $p"
               exit 1
             }
           }
+          Write-Host "[OK] All portable bundle files verified"
 
       - name: Generate SHA256 checksum
         shell: pwsh

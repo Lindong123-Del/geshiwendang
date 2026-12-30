@@ -11,21 +11,49 @@ from pathlib import Path
 from typing import Any
 
 from gsdoc.config import get_audit_log_path, load_config, normalize_win_path
-from gsdoc.types import OutputExistsError, SecurityError
+from gsdoc.types import GsdocError, OutputExistsError, SecurityError
+
+
+def _normalize_win_compare_path(p: Path) -> str:
+    s = str(p)
+    if s.startswith("\\\\?\\UNC\\") or s.startswith("\\\\?\\unc\\"):
+        s = "\\\\" + s[8:]
+    elif s.startswith("\\\\?\\"):
+        s = s[4:]
+    return s.lower().rstrip("\\")
 
 
 def _is_within(target: Path, root: Path) -> bool:
     t_res = target.resolve(strict=False)
     r_res = root.resolve(strict=False)
     if platform.system() == "Windows":
-        t_str = str(t_res).lower().rstrip("\\")
-        r_str = str(r_res).lower().rstrip("\\")
+        t_str = _normalize_win_compare_path(t_res)
+        r_str = _normalize_win_compare_path(r_res)
         return t_str == r_str or t_str.startswith(r_str + "\\")
     try:
         t_res.relative_to(r_res)
         return True
     except ValueError:
         return False
+
+
+def is_same_path(a: str | Path, b: str | Path) -> bool:
+    """判断两个路径是否指向同一文件（Windows 大小写与 \\\\?\\ 前缀不敏感，并兼容硬链接/符号链接）。"""
+    pa = normalize_win_path(a)
+    pb = normalize_win_path(b)
+    a_res = pa.resolve(strict=False)
+    b_res = pb.resolve(strict=False)
+    if platform.system() == "Windows":
+        if _normalize_win_compare_path(a_res) == _normalize_win_compare_path(b_res):
+            return True
+    elif a_res == b_res:
+        return True
+    try:
+        if pa.exists() and pb.exists() and os.path.samefile(pa, pb):
+            return True
+    except OSError:
+        pass
+    return False
 
 
 class PathGuard:
@@ -88,6 +116,7 @@ def resolve_output_path(
 
     - 若未显式指定 output_path，则基于 input_path 自动生成新文件名，若冲突自动追加 _2/_3，永不覆盖原件。
     - 若显式指定了 output_path 且文件已存在：仅当 force=True 时允许覆盖，否则抛出 OutputExistsError。
+    - 若输出路径与输入文件指向同一文件：无论是否传入 force，始终拒绝并返回 SAME_INPUT_OUTPUT。
     """
     src = normalize_win_path(input_path)
     target_ext = ext if ext is not None else src.suffix
@@ -96,24 +125,40 @@ def resolve_output_path(
 
     if output_path is None or str(output_path).strip() == "":
         base = src.parent / f"{src.stem}{suffix}{target_ext}"
+        if guard is not None:
+            guard.check_path(base, label="输出路径")
         candidate = base
         idx = 2
-        while candidate.exists() or candidate.resolve(strict=False) == src.resolve(strict=False):
+        while (
+            candidate.exists()
+            or candidate.is_symlink()
+            or is_same_path(candidate, src)
+        ):
             candidate = src.parent / f"{src.stem}{suffix}_{idx}{target_ext}"
             idx += 1
         out = candidate
+        if guard is not None:
+            out = guard.check_path(out, label="输出路径")
     else:
         out = normalize_win_path(output_path)
+        if guard is not None:
+            out = guard.check_path(out, label="输出路径")
         if out.exists() and out.is_dir():
             out = out / f"{src.stem}{suffix}{target_ext}"
-        if out.exists() and not force:
+            if guard is not None:
+                out = guard.check_path(out, label="输出路径")
+        if is_same_path(out, src):
+            raise GsdocError(
+                f"输出路径与输入文件相同，为防止破坏原文件已拒绝写入: {out}",
+                code="SAME_INPUT_OUTPUT",
+                details={"input": str(src), "output": str(out)},
+            )
+        if (out.exists() or out.is_symlink()) and not force:
             raise OutputExistsError(
                 f"输出文件已存在，为防止误覆盖已拒绝写入: {out}（如需覆盖请显式传 --force / force=True）",
                 details={"output": str(out)},
             )
 
-    if guard is not None:
-        out = guard.check_path(out, label="输出路径")
     out.parent.mkdir(parents=True, exist_ok=True)
     return out
 
@@ -160,7 +205,7 @@ def write_audit_log(
     try:
         log_path = get_audit_log_path()
         with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except OSError:
+            fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    except (OSError, TypeError, ValueError):
         # 审计写入失败不应阻断核心工具执行
         pass

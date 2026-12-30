@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -84,8 +85,11 @@ class ActionResult:
 
 
 def file_size(path: str | Path) -> int:
-    p = Path(path)
-    return p.stat().st_size if p.exists() and p.is_file() else 0
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) else 0
 
 
 def total_size(paths: list[str | Path]) -> int:
@@ -93,7 +97,8 @@ def total_size(paths: list[str | Path]) -> int:
 
 
 def error_result(action: str, exc: Exception, *, inputs: list[str] | None = None) -> ActionResult:
-    code = getattr(exc, "code", type(exc).__name__)
+    raw_code = getattr(exc, "code", None)
+    code = raw_code if isinstance(raw_code, str) and raw_code else type(exc).__name__
     details = getattr(exc, "details", {})
     return ActionResult(
         ok=False,

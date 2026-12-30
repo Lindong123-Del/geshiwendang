@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from gsdoc.config import normalize_win_path
 from gsdoc.security import PathGuard, resolve_output_path
 from gsdoc.types import ActionResult, EngineMissingError, GsdocError, file_size
 
@@ -15,12 +16,12 @@ PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 DEFAULT_CN_FONT = "微软雅黑"
 
 
-def _import_pptx() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+def _import_pptx() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
     try:
         import pptx
         from lxml import etree
         from pptx.dml.color import RGBColor
-        from pptx.enum.shapes import MSO_SHAPE_TYPE
+        from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
         from pptx.enum.text import PP_ALIGN
         from pptx.oxml.ns import qn
         from pptx.util import Inches, Pt
@@ -29,10 +30,25 @@ def _import_pptx() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
             "未安装 python-pptx，无法处理 PowerPoint (.pptx) 文档。请运行: uv pip install python-pptx",
             details={"package": "python-pptx", "install_hint": "uv pip install python-pptx"},
         ) from exc
-    return pptx, RGBColor, MSO_SHAPE_TYPE, PP_ALIGN, (Inches, Pt), qn, etree
+    return pptx, RGBColor, MSO_SHAPE_TYPE, PP_PLACEHOLDER, PP_ALIGN, (Inches, Pt), qn, etree
 
 
-def _validate_input_file(input_path: str | Path, guard: PathGuard | None, *, label: str = "输入文件") -> tuple[Path, PathGuard]:
+def _open_pptx(pptx_mod: Any, src: Path, *, label: str = "PPT 文档") -> Any:
+    try:
+        return pptx_mod.Presentation(str(src))
+    except GsdocError:
+        raise
+    except Exception as exc:
+        raise GsdocError(
+            f"无法打开 {label}（文件可能已损坏、格式不受支持或受密码加密）: {src.name} ({exc})",
+            code="INVALID_DOCUMENT",
+            details={"path": str(src), "error": str(exc)},
+        ) from exc
+
+
+def _validate_input_file(
+    input_path: str | Path, guard: PathGuard | None, *, label: str = "输入文件"
+) -> tuple[Path, PathGuard]:
     active_guard = guard or PathGuard.unrestricted()
     src = active_guard.check_path(input_path, label=label)
     if not src.exists() or not src.is_file():
@@ -43,7 +59,10 @@ def _validate_input_file(input_path: str | Path, guard: PathGuard | None, *, lab
 def _read_text_auto(path: Path) -> tuple[str, str]:
     raw = path.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
-        return raw.decode("utf-8-sig"), "utf-8-sig"
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
     for enc in ("utf-8", "gb18030", "big5"):
         try:
             return raw.decode(enc), enc
@@ -66,7 +85,11 @@ def _normalize_replacements(replacements: dict[str, Any]) -> dict[str, str]:
 def _iter_shapes_recursive(shapes: Any, MSO_SHAPE_TYPE: Any) -> list[Any]:
     result: list[Any] = []
     for shape in shapes:
-        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+        try:
+            is_group = shape.shape_type == MSO_SHAPE_TYPE.GROUP
+        except NotImplementedError:
+            is_group = False
+        if is_group:
             result.extend(_iter_shapes_recursive(shape.shapes, MSO_SHAPE_TYPE))
         else:
             result.append(shape)
@@ -142,7 +165,8 @@ def _replace_placeholders_in_paragraph(
             last_cur = runs[last_idx].text or ""
             runs[first_idx].text = first_cur[:first_offset] + val
             for mid_idx in range(first_idx + 1, last_idx):
-                runs[mid_idx].text = ""
+                if runs[mid_idx].text:
+                    runs[mid_idx].text = ""
             runs[last_idx].text = last_cur[last_offset:]
 
         replaced[key] = replaced.get(key, 0) + 1
@@ -178,8 +202,9 @@ def _set_pptx_run_font(
     size_pt: float | None = None,
     bold: bool | None = None,
     color_rgb: tuple[int, int, int] | None = None,
+    _ctx: tuple[Any, ...] | None = None,
 ) -> None:
-    _, RGBColor, _, _, (_, Pt), qn, etree = _import_pptx()
+    _, RGBColor, _, _, _, (_, Pt), qn, etree = _ctx if _ctx is not None else _import_pptx()
     latin_font = latin or east_asia
     run.font.name = latin_font
     if size_pt is not None:
@@ -189,10 +214,29 @@ def _set_pptx_run_font(
     if color_rgb is not None:
         run.font.color.rgb = RGBColor(*color_rgb)
 
+    # 按 DrawingML CT_TextCharacterProperties XSD 顺序插入 <a:ea>（紧接 <a:latin> 之后）
     rPr = run._r.get_or_add_rPr()
     ea = rPr.find(qn("a:ea"))
     if ea is None:
-        ea = etree.SubElement(rPr, qn("a:ea"))
+        ea = etree.Element(qn("a:ea"))
+        latin_el = rPr.find(qn("a:latin"))
+        if latin_el is not None:
+            rPr.insert(rPr.index(latin_el) + 1, ea)
+        else:
+            after_tags = {
+                qn("a:cs"),
+                qn("a:sym"),
+                qn("a:hlinkClick"),
+                qn("a:hlinkMouseOver"),
+                qn("a:rtl"),
+                qn("a:extLst"),
+            }
+            insert_idx = len(rPr)
+            for idx, child in enumerate(rPr):
+                if child.tag in after_tags:
+                    insert_idx = idx
+                    break
+            rPr.insert(insert_idx, ea)
     ea.set("typeface", east_asia)
 
 
@@ -202,10 +246,10 @@ def pptx_inspect(
     guard: PathGuard | None = None,
 ) -> ActionResult:
     """检视 PowerPoint (.pptx) 每页标题、正文文本、表格内容、演讲者备注及 {{变量}} 占位符。"""
-    pptx, _, MSO_SHAPE_TYPE, _, _, _, _ = _import_pptx()
+    pptx, _, MSO_SHAPE_TYPE, _, _, _, _, _ = _import_pptx()
     src, _ = _validate_input_file(input_path, guard)
 
-    prs = pptx.Presentation(str(src))
+    prs = _open_pptx(pptx, src)
     width_in = round(prs.slide_width / 914400, 2) if prs.slide_width else 0.0
     height_in = round(prs.slide_height / 914400, 2) if prs.slide_height else 0.0
 
@@ -215,7 +259,11 @@ def pptx_inspect(
     for idx, slide in enumerate(prs.slides, start=1):
         slide_placeholders: Counter[str] = Counter()
         title_shape = slide.shapes.title
-        title_text = (title_shape.text or "").strip() if title_shape is not None else ""
+        title_text = (
+            (title_shape.text or "").strip()
+            if (title_shape is not None and title_shape.has_text_frame)
+            else ""
+        )
         title_shape_id = title_shape.shape_id if title_shape is not None else None
 
         body_texts: list[str] = []
@@ -229,9 +277,15 @@ def pptx_inspect(
                     body_texts.append(text)
             if shape.has_table:
                 tbl_rows: list[list[str]] = []
+                seen_tc: set[int] = set()
                 for row in shape.table.rows:
                     row_cells: list[str] = []
                     for cell in row.cells:
+                        tc_id = id(cell._tc)
+                        if getattr(cell, "is_spanned", False) or tc_id in seen_tc:
+                            row_cells.append("")
+                            continue
+                        seen_tc.add(tc_id)
                         _collect_placeholders_from_text_frame(cell.text_frame, slide_placeholders)
                         row_cells.append((cell.text or "").strip())
                     tbl_rows.append(row_cells)
@@ -287,7 +341,7 @@ def pptx_fill_template(
     guard: PathGuard | None = None,
 ) -> ActionResult:
     """套版填充 PowerPoint (.pptx) 中文本框、组合形状、表格与备注里的 {{key}} 变量。"""
-    pptx, _, MSO_SHAPE_TYPE, _, _, _, _ = _import_pptx()
+    pptx, _, MSO_SHAPE_TYPE, _, _, _, _, _ = _import_pptx()
     src, active_guard = _validate_input_file(input_path, guard)
     out = resolve_output_path(
         src,
@@ -299,7 +353,7 @@ def pptx_fill_template(
     )
 
     norm_map = _normalize_replacements(replacements)
-    prs = pptx.Presentation(str(src))
+    prs = _open_pptx(pptx, src)
 
     replaced_by_key: Counter[str] = Counter()
     locations_count: Counter[str] = Counter()
@@ -314,8 +368,13 @@ def pptx_fill_template(
                     locations_count["shapes"] += cnt
                 _collect_placeholders_from_text_frame(shape.text_frame, remaining_counter)
             if shape.has_table:
+                seen_tc: set[int] = set()
                 for row in shape.table.rows:
                     for cell in row.cells:
+                        tc_id = id(cell._tc)
+                        if getattr(cell, "is_spanned", False) or tc_id in seen_tc:
+                            continue
+                        seen_tc.add(tc_id)
                         per = _replace_placeholders_in_text_frame(cell.text_frame, norm_map)
                         for k, cnt in per.items():
                             replaced_by_key[k] += cnt
@@ -367,9 +426,9 @@ def _parse_pipe_row(line: str) -> list[str]:
     stripped = line.strip()
     if stripped.startswith("|"):
         stripped = stripped[1:]
-    if stripped.endswith("|"):
+    if re.search(r"(?<!\\)\|$", stripped):
         stripped = stripped[:-1]
-    return [c.strip() for c in stripped.split("|")]
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", stripped)]
 
 
 def _is_table_sep(line: str) -> bool:
@@ -377,7 +436,45 @@ def _is_table_sep(line: str) -> bool:
     if "|" not in stripped:
         return False
     cells = _parse_pipe_row(stripped)
-    return bool(cells) and all(bool(re.match(r"^:?-{2,}:?$", c)) for c in cells)
+    return bool(cells) and all(bool(re.match(r"^:?-+:?$", c)) for c in cells)
+
+
+def _parse_json_bullets(item: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_bullets = item.get("bullets") if item.get("bullets") is not None else item.get("points")
+    if raw_bullets is None:
+        return []
+    if isinstance(raw_bullets, str) or not isinstance(raw_bullets, list):
+        raise GsdocError(
+            "JSON 大纲中的 bullets/points 必须为数组（list），不能为字符串或其他类型。",
+            code="INVALID_OUTLINE",
+            details={"bullets_type": type(raw_bullets).__name__},
+        )
+    parsed: list[dict[str, Any]] = []
+    for entry in raw_bullets:
+        if isinstance(entry, dict):
+            raw_lvl = entry.get("level", 0)
+            if isinstance(raw_lvl, bool):
+                raise GsdocError(
+                    f"JSON 大纲中的 bullet level 必须为整数: {raw_lvl!r}",
+                    code="INVALID_OUTLINE",
+                )
+            try:
+                lvl = int(raw_lvl)
+            except (TypeError, ValueError) as exc:
+                raise GsdocError(
+                    f"JSON 大纲中的 bullet level 必须为整数: {raw_lvl!r}",
+                    code="INVALID_OUTLINE",
+                ) from exc
+            parsed.append(
+                {
+                    "text": str(entry.get("text", "")),
+                    "level": max(0, min(lvl, 4)),
+                    "bold": bool(entry.get("bold", False)),
+                }
+            )
+        else:
+            parsed.append({"text": str(entry), "level": 0, "bold": False})
+    return parsed
 
 
 def _parse_outline_spec(raw_text: str, *, prefer_json: bool = False) -> tuple[str, list[dict[str, Any]]]:
@@ -397,7 +494,7 @@ def _parse_outline_spec(raw_text: str, *, prefer_json: bool = False) -> tuple[st
                             "kind": "cover",
                             "title": str(payload.get("title", "")),
                             "subtitle": str(payload.get("subtitle", "")),
-                            "bullets": [],
+                            "bullets": _parse_json_bullets(payload),
                             "notes": str(payload.get("notes", "")),
                             "table": None,
                         }
@@ -406,17 +503,12 @@ def _parse_outline_spec(raw_text: str, *, prefer_json: bool = False) -> tuple[st
                     if not isinstance(item, dict):
                         continue
                     kind = "cover" if item.get("layout") in ("cover", "title") else "content"
-                    raw_bullets = item.get("bullets") or item.get("points") or []
-                    bullets = [
-                        (b if isinstance(b, dict) else {"text": str(b), "level": 0})
-                        for b in raw_bullets
-                    ]
                     slides.append(
                         {
                             "kind": kind,
                             "title": str(item.get("title", "")),
                             "subtitle": str(item.get("subtitle", "")),
-                            "bullets": bullets,
+                            "bullets": _parse_json_bullets(item),
                             "notes": str(item.get("notes", "")),
                             "table": item.get("table"),
                         }
@@ -425,12 +517,15 @@ def _parse_outline_spec(raw_text: str, *, prefer_json: bool = False) -> tuple[st
                 for idx, item in enumerate(payload):
                     if not isinstance(item, dict):
                         continue
-                    kind = "cover" if (item.get("layout") in ("cover", "title") or (idx == 0 and not item.get("bullets") and not item.get("table"))) else "content"
-                    raw_bullets = item.get("bullets") or item.get("points") or []
-                    bullets = [
-                        (b if isinstance(b, dict) else {"text": str(b), "level": 0})
-                        for b in raw_bullets
-                    ]
+                    bullets = _parse_json_bullets(item)
+                    kind = (
+                        "cover"
+                        if (
+                            item.get("layout") in ("cover", "title")
+                            or (idx == 0 and not bullets and not item.get("table"))
+                        )
+                        else "content"
+                    )
                     slides.append(
                         {
                             "kind": kind,
@@ -465,7 +560,7 @@ def _parse_outline_spec(raw_text: str, *, prefer_json: bool = False) -> tuple[st
             i += 1
             continue
 
-        m_h1 = re.match(r"^#\s+(.+?)\s*#*$", s)
+        m_h1 = re.match(r"^#\s+(.+?)(?:\s+#+)?$", s)
         if m_h1:
             current = {
                 "kind": "cover",
@@ -479,7 +574,7 @@ def _parse_outline_spec(raw_text: str, *, prefer_json: bool = False) -> tuple[st
             i += 1
             continue
 
-        m_h2 = re.match(r"^##\s+(.+?)\s*#*$", s)
+        m_h2 = re.match(r"^##\s+(.+?)(?:\s+#+)?$", s)
         if m_h2:
             current = {
                 "kind": "content",
@@ -514,7 +609,7 @@ def _parse_outline_spec(raw_text: str, *, prefer_json: bool = False) -> tuple[st
             continue
 
         # 三级标题作为加粗子要点
-        m_h3 = re.match(r"^###+\s+(.+?)\s*#*$", s)
+        m_h3 = re.match(r"^###+\s+(.+?)(?:\s+#+)?$", s)
         if m_h3:
             current["bullets"].append({"text": m_h3.group(1).strip(), "level": 0, "bold": True})
             i += 1
@@ -560,6 +655,20 @@ def _clear_presentation_slides(prs: Any, qn: Any) -> None:
             prs.part.drop_rel(rId)
         sldIdLst.remove(sldId)
 
+    # 清除引用已删除幻灯片 ID 的 <p:custShowLst> 和 <p14:sectionLst>，避免 PowerPoint 弹出修复提示
+    pres_el = prs._element
+    for cust_show in list(pres_el.xpath("./*[local-name()='custShowLst']")):
+        pres_el.remove(cust_show)
+    for sec_lst in list(pres_el.xpath(".//*[local-name()='sectionLst']")):
+        parent = sec_lst.getparent()
+        if parent is not None:
+            parent.remove(sec_lst)
+            parent_local = parent.tag.rsplit("}", 1)[-1] if isinstance(parent.tag, str) else ""
+            if parent_local == "ext" and len(parent) == 0:
+                ext_lst = parent.getparent()
+                if ext_lst is not None:
+                    ext_lst.remove(parent)
+
 
 def _pick_layout(prs: Any, kind: str) -> Any:
     layouts = list(prs.slide_layouts)
@@ -578,14 +687,55 @@ def _pick_layout(prs: Any, kind: str) -> Any:
     return layouts[1] if len(layouts) > 1 else layouts[0]
 
 
-def _find_body_placeholder(slide: Any, title_shape: Any) -> Any | None:
+def _find_body_placeholder(
+    slide: Any,
+    title_shape: Any,
+    *,
+    kind: str = "content",
+    PP_PLACEHOLDER: Any = None,
+) -> Any | None:
     title_id = title_shape.shape_id if title_shape is not None else None
+    excluded_types: set[Any] = set()
+    allowed_types: set[Any] = set()
+    if PP_PLACEHOLDER is not None:
+        excluded_types = {
+            PP_PLACEHOLDER.DATE,
+            PP_PLACEHOLDER.FOOTER,
+            PP_PLACEHOLDER.SLIDE_NUMBER,
+            PP_PLACEHOLDER.HEADER,
+            PP_PLACEHOLDER.TITLE,
+            PP_PLACEHOLDER.CENTER_TITLE,
+        }
+        if kind == "cover":
+            allowed_types = {
+                PP_PLACEHOLDER.SUBTITLE,
+                PP_PLACEHOLDER.BODY,
+                PP_PLACEHOLDER.OBJECT,
+            }
+        else:
+            allowed_types = {
+                PP_PLACEHOLDER.BODY,
+                PP_PLACEHOLDER.OBJECT,
+            }
+
+    fallback_candidate: Any | None = None
     for ph in slide.placeholders:
-        if ph.shape_id == title_id:
+        if ph.shape_id == title_id or not ph.has_text_frame:
             continue
-        if ph.has_text_frame:
+        if PP_PLACEHOLDER is not None:
+            try:
+                ph_type = ph.placeholder_format.type
+            except Exception:
+                continue
+            if ph_type in excluded_types or ph_type not in allowed_types:
+                continue
+            if kind == "cover" and ph_type == PP_PLACEHOLDER.SUBTITLE:
+                return ph
+            if fallback_candidate is None:
+                fallback_candidate = ph
+        else:
             return ph
-    return None
+    return fallback_candidate
 
 
 def pptx_from_outline(
@@ -598,7 +748,8 @@ def pptx_from_outline(
     guard: PathGuard | None = None,
 ) -> ActionResult:
     """从 Markdown 或 JSON 大纲生成规范化中文 PPT（可选继承 template_path 的母版与版式）。"""
-    pptx, RGBColor, _, PP_ALIGN, (Inches, Pt), qn, _ = _import_pptx()
+    ctx = _import_pptx()
+    pptx, RGBColor, _, PP_PLACEHOLDER, PP_ALIGN, (Inches, Pt), qn, _ = ctx
     active_guard = guard or PathGuard.unrestricted()
 
     inputs: list[str] = []
@@ -607,7 +758,11 @@ def pptx_from_outline(
 
     if is_raw_text:
         raw_text = str(outline_source)
-        anchor = Path(template_path).parent / "outline.md" if template_path else Path.cwd() / "presentation.md"
+        anchor = (
+            normalize_win_path(template_path).parent / "outline.md"
+            if template_path
+            else Path.cwd() / "presentation.md"
+        )
         out = resolve_output_path(
             anchor,
             output_path,
@@ -633,8 +788,10 @@ def pptx_from_outline(
 
     used_template = False
     if template_path is not None and str(template_path).strip():
-        tpl_path, active_guard = _validate_input_file(template_path, active_guard, label="PPT 模板文件")
-        prs = pptx.Presentation(str(tpl_path))
+        tpl_path, active_guard = _validate_input_file(
+            template_path, active_guard, label="PPT 模板文件"
+        )
+        prs = _open_pptx(pptx, tpl_path, label="PPT 模板文件")
         _clear_presentation_slides(prs, qn)
         used_template = True
         inputs.append(str(tpl_path))
@@ -645,8 +802,14 @@ def pptx_from_outline(
         prs.slide_height = Inches(7.5)
 
     source_format, slide_specs = _parse_outline_spec(raw_text, prefer_json=prefer_json)
+    warnings: list[str] = []
 
-    for spec in slide_specs:
+    sw = prs.slide_width or Inches(13.333)
+    sh = prs.slide_height or Inches(7.5)
+    margin_x = int(sw * 0.06)
+    content_w = int(sw - 2 * margin_x)
+
+    for slide_idx, spec in enumerate(slide_specs, start=1):
         kind = spec.get("kind", "content")
         layout = _pick_layout(prs, kind)
         slide = prs.slides.add_slide(layout)
@@ -672,11 +835,12 @@ def pptx_from_outline(
                         size_pt=40.0 if kind == "cover" else 28.0,
                         bold=True,
                         color_rgb=(30, 41, 59),
+                        _ctx=ctx,
                     )
                 else:
-                    _set_pptx_run_font(run, east_asia=DEFAULT_CN_FONT)
+                    _set_pptx_run_font(run, east_asia=DEFAULT_CN_FONT, _ctx=ctx)
             else:
-                tb = slide.shapes.add_textbox(Inches(0.8), Inches(0.6), Inches(11.7), Inches(1.0))
+                tb = slide.shapes.add_textbox(margin_x, int(sh * 0.08), content_w, int(sh * 0.14))
                 p = tb.text_frame.paragraphs[0]
                 run = p.add_run()
                 run.text = title_text
@@ -686,15 +850,28 @@ def pptx_from_outline(
                     size_pt=36.0 if kind == "cover" else 26.0,
                     bold=True,
                     color_rgb=(30, 41, 59),
+                    _ctx=ctx,
                 )
 
         if kind == "cover":
+            cover_lines: list[str] = []
             if subtitle_text:
-                sub_ph = _find_body_placeholder(slide, title_shape)
+                cover_lines.extend(subtitle_text.splitlines())
+            if bullets:
+                cover_lines.extend(
+                    str(b.get("text", "")).strip()
+                    for b in bullets
+                    if str(b.get("text", "")).strip()
+                )
+            if cover_lines:
+                sub_ph = _find_body_placeholder(
+                    slide, title_shape, kind="cover", PP_PLACEHOLDER=PP_PLACEHOLDER
+                )
                 if sub_ph is not None:
                     tf = sub_ph.text_frame
                     tf.clear()
-                    for idx, line in enumerate(subtitle_text.splitlines()):
+                    tf.word_wrap = True
+                    for idx, line in enumerate(cover_lines):
                         p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
                         run = p.add_run()
                         run.text = line
@@ -704,36 +881,57 @@ def pptx_from_outline(
                                 east_asia=DEFAULT_CN_FONT,
                                 size_pt=20.0,
                                 color_rgb=(71, 85, 105),
+                                _ctx=ctx,
                             )
                         else:
-                            _set_pptx_run_font(run, east_asia=DEFAULT_CN_FONT)
+                            _set_pptx_run_font(run, east_asia=DEFAULT_CN_FONT, _ctx=ctx)
                 else:
-                    tb = slide.shapes.add_textbox(Inches(1.0), Inches(4.2), Inches(11.3), Inches(1.5))
+                    tb = slide.shapes.add_textbox(
+                        int(sw * 0.08), int(sh * 0.56), int(sw * 0.84), int(sh * 0.24)
+                    )
                     tf = tb.text_frame
                     tf.word_wrap = True
-                    p = tf.paragraphs[0]
-                    p.alignment = PP_ALIGN.CENTER
-                    run = p.add_run()
-                    run.text = subtitle_text
-                    _set_pptx_run_font(
-                        run,
-                        east_asia=DEFAULT_CN_FONT,
-                        size_pt=20.0,
-                        color_rgb=(71, 85, 105),
-                    )
+                    for idx, line in enumerate(cover_lines):
+                        p = tf.paragraphs[0] if idx == 0 else tf.add_paragraph()
+                        p.alignment = PP_ALIGN.CENTER
+                        run = p.add_run()
+                        run.text = line
+                        _set_pptx_run_font(
+                            run,
+                            east_asia=DEFAULT_CN_FONT,
+                            size_pt=20.0,
+                            color_rgb=(71, 85, 105),
+                            _ctx=ctx,
+                        )
+            if table_data:
+                warnings.append(f"第 {slide_idx} 页为封面版式，已跳过其中的表格渲染")
         else:
+            body_ph = _find_body_placeholder(
+                slide, title_shape, kind="content", PP_PLACEHOLDER=PP_PLACEHOLDER
+            )
+            has_table = bool(table_data and len(table_data) > 0)
+            table_top = int(sh * 0.56) if bullets else int(sh * 0.24)
+
             if bullets:
-                body_ph = _find_body_placeholder(slide, title_shape)
                 if body_ph is not None:
                     tf = body_ph.text_frame
                     tf.clear()
+                    if has_table and body_ph.top is not None and body_ph.height is not None:
+                        max_body_h = max(int(table_top - body_ph.top - int(sh * 0.03)), int(sh * 0.18))
+                        if body_ph.height > max_body_h:
+                            body_ph.height = max_body_h
                 else:
-                    tb = slide.shapes.add_textbox(Inches(0.8), Inches(1.8), Inches(11.7), Inches(4.8))
+                    body_h = int(sh * 0.30) if has_table else int(sh * 0.64)
+                    tb = slide.shapes.add_textbox(margin_x, int(sh * 0.24), content_w, body_h)
                     tf = tb.text_frame
                 tf.word_wrap = True
                 for b_idx, item in enumerate(bullets):
                     p = tf.paragraphs[0] if b_idx == 0 else tf.add_paragraph()
-                    lvl = int(item.get("level", 0))
+                    raw_lvl = item.get("level", 0)
+                    try:
+                        lvl = int(raw_lvl)
+                    except (TypeError, ValueError):
+                        lvl = 0
                     p.level = max(0, min(lvl, 4))
                     p.space_after = Pt(8)
                     run = p.add_run()
@@ -745,22 +943,30 @@ def pptx_from_outline(
                             size_pt=18.0 if lvl == 0 else 15.0,
                             bold=bool(item.get("bold", False)),
                             color_rgb=(51, 65, 85),
+                            _ctx=ctx,
                         )
                     else:
                         _set_pptx_run_font(
                             run,
                             east_asia=DEFAULT_CN_FONT,
                             bold=True if item.get("bold") else None,
+                            _ctx=ctx,
                         )
+            elif has_table and body_ph is not None:
+                # 仅有表格而无正文要点时，移除未使用的空正文占位符避免表格与其重叠
+                sp = body_ph._element
+                sp_parent = sp.getparent()
+                if sp_parent is not None:
+                    sp_parent.remove(sp)
 
-            if table_data and len(table_data) > 0:
+            if has_table and table_data is not None:
                 rows_n = len(table_data)
                 cols_n = max(len(r) for r in table_data)
                 if cols_n > 0:
-                    top_in = 4.2 if bullets else 1.8
-                    height_in = min(0.55 * rows_n, 4.8 if not bullets else 2.8)
+                    max_tbl_h = int(sh * 0.37) if bullets else int(sh * 0.64)
+                    tbl_h = min(int(Inches(0.55) * rows_n), max_tbl_h)
                     tbl_shape = slide.shapes.add_table(
-                        rows_n, cols_n, Inches(0.8), Inches(top_in), Inches(11.7), Inches(height_in)
+                        rows_n, cols_n, margin_x, table_top, content_w, tbl_h
                     )
                     tbl = tbl_shape.table
                     for r_idx, row_vals in enumerate(table_data):
@@ -777,6 +983,7 @@ def pptx_from_outline(
                                 size_pt=14.0 if r_idx == 0 else 13.0,
                                 bold=(r_idx == 0),
                                 color_rgb=(30, 41, 59),
+                                _ctx=ctx,
                             )
                             if r_idx == 0:
                                 cell.fill.solid()
@@ -784,7 +991,8 @@ def pptx_from_outline(
 
         if notes_text:
             notes_tf = slide.notes_slide.notes_text_frame
-            notes_tf.text = notes_text
+            if notes_tf is not None:
+                notes_tf.text = notes_text
 
     prs.save(str(out))
 
@@ -806,4 +1014,5 @@ def pptx_from_outline(
             "used_template": used_template,
             "is_raw_text": is_raw_text,
         },
+        warnings=warnings,
     )

@@ -18,13 +18,20 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {
+    # Ignore in non-console hosts (e.g. Desktop shortcut / redirected handles).
+}
 
 function Normalize-WinPath {
     param([Parameter(Mandatory = $true)][string]$PathText)
     $trimmed = $PathText.Trim().Trim('"').Trim("'")
     if ($trimmed.Length -ge 2 -and $trimmed[1] -eq ':' -and [char]::IsLetter($trimmed[0])) {
         $trimmed = $trimmed.Substring(0, 1).ToUpperInvariant() + $trimmed.Substring(1)
+    }
+    while ($trimmed.Length -gt 3 -and ($trimmed.EndsWith('\') -or $trimmed.EndsWith('/'))) {
+        $trimmed = $trimmed.Substring(0, $trimmed.Length - 1)
     }
     return $trimmed
 }
@@ -56,7 +63,7 @@ Write-Host "============================================================" -Foreg
 Push-Location -LiteralPath $repoRoot
 try {
     if (-not $SkipSync) {
-        $syncArgs = @("sync", "--extra", "desktop")
+        $syncArgs = @("sync", "--extra", "desktop", "--extra", "build")
         if ($WithOcr) {
             $syncArgs += @("--extra", "ocr")
         }
@@ -69,7 +76,8 @@ try {
         Write-Host "[1/4] 跳过 uv sync (-SkipSync)。" -ForegroundColor DarkGray
     }
 
-    # Ensure PyInstaller is available in the uv environment
+    # Ensure PyInstaller is installed directly inside .venv (avoid ephemeral --with overlays
+    # so PyInstaller hooks see the exact .venv packages and native DLLs).
     Write-Host "[2/4] 检查/准备 PyInstaller..." -ForegroundColor Cyan
     $hasPyInstaller = $false
     try {
@@ -81,14 +89,26 @@ try {
         $hasPyInstaller = $false
     }
 
-    $pyiArgs = @("--noconfirm", "--clean", $specPath)
-    if ($hasPyInstaller) {
-        Write-Host "      使用当前虚拟环境中的 PyInstaller 构建..." -ForegroundColor Cyan
-        & $uvCmd.Source run --no-sync pyinstaller @pyiArgs
-    } else {
-        Write-Host "      通过 uv --with pyinstaller 运行构建..." -ForegroundColor Cyan
-        & $uvCmd.Source run --no-sync --with pyinstaller pyinstaller @pyiArgs
+    if (-not $hasPyInstaller) {
+        if ($SkipSync) {
+            Write-Host "      .venv 中未检测到 PyInstaller，正在安装 pyinstaller>=6.10,<7..." -ForegroundColor Cyan
+            & $uvCmd.Source pip install "pyinstaller>=6.10,<7"
+        } else {
+            $buildSyncArgs = @("sync", "--extra", "desktop", "--extra", "build")
+            if ($WithOcr) {
+                $buildSyncArgs += @("--extra", "ocr")
+            }
+            Write-Host "      .venv 中未检测到 PyInstaller，正在同步 build 依赖: uv $($buildSyncArgs -join ' ')" -ForegroundColor Cyan
+            & $uvCmd.Source @buildSyncArgs
+        }
+        if ($LASTEXITCODE -ne 0) {
+            throw "安装 PyInstaller 到 .venv 失败（退出码 $LASTEXITCODE）。"
+        }
     }
+
+    $pyiArgs = @("--noconfirm", "--clean", $specPath)
+    Write-Host "      使用当前虚拟环境中的 PyInstaller 构建..." -ForegroundColor Cyan
+    & $uvCmd.Source run --no-sync pyinstaller @pyiArgs
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller 构建失败（退出码 $LASTEXITCODE）。"
     }
