@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gsdoc"
-version = "0.1.0"
+version = "0.1.2"
 description = "格式文档 (gsdoc) — 独立零广告的本地 PDF 与 AI Office 工具箱（Win11 桌面端 + 统一 CLI + 低 Token MCP）"
 readme = "README.md"
 license = { text = "MIT" }

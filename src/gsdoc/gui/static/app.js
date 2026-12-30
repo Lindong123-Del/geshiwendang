@@ -645,7 +645,7 @@
         $("engineBadge").textContent = "🔴 状态加载异常";
         return;
       }
-      $("versionText").textContent = `v${data.version || "0.1.0"}`;
+      $("versionText").textContent = `v${data.version || "0.1.2"}`;
       $("engineBadge").textContent = "🟢 本地引擎就绪";
 
       const cfg = data.config || {};
