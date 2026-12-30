@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gsdoc"
-version = "0.1.0"
+version = "0.1.2"
 description = "格式文档 (gsdoc) — 独立零广告的本地 PDF 与 AI Office 工具箱（Win11 桌面端 + 统一 CLI + 低 Token MCP）"
 readme = "README.md"
 license = { text = "MIT" }
@@ -33,6 +33,9 @@ ocr = [
 desktop = [
     "pywebview>=5.3.0",
 ]
+build = [
+    "pyinstaller>=6.10,<7",
+]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",
@@ -42,6 +45,8 @@ dev = [
 [project.scripts]
 gsdoc = "gsdoc.cli.main:app_entry"
 gsdoc-mcp = "gsdoc.mcp.server:run_stdio"
+
+[project.gui-scripts]
 gsdoc-gui = "gsdoc.gui.launcher:main"
 
 [tool.hatch.build.targets.wheel]

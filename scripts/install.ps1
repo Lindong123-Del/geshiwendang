@@ -21,13 +21,20 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch {
+    # Ignore in non-console hosts (e.g. Desktop shortcut / redirected handles).
+}
 
 function Normalize-WinPath {
     param([Parameter(Mandatory = $true)][string]$PathText)
     $trimmed = $PathText.Trim().Trim('"').Trim("'")
     if ($trimmed.Length -ge 2 -and $trimmed[1] -eq ':' -and [char]::IsLetter($trimmed[0])) {
         $trimmed = $trimmed.Substring(0, 1).ToUpperInvariant() + $trimmed.Substring(1)
+    }
+    while ($trimmed.Length -gt 3 -and ($trimmed.EndsWith('\') -or $trimmed.EndsWith('/'))) {
+        $trimmed = $trimmed.Substring(0, $trimmed.Length - 1)
     }
     return $trimmed
 }
@@ -90,6 +97,7 @@ function Ensure-UvInstalled {
     }
 
     Write-Host "正在安装 uv..." -ForegroundColor Cyan
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $installScript = Invoke-RestMethod -Uri "https://astral.sh/uv/install.ps1"
     Invoke-Expression $installScript
     Refresh-UserPath
@@ -319,13 +327,19 @@ Write-Host "[4/4] 创建桌面快捷方式..." -ForegroundColor Cyan
 if (-not $SkipShortcut) {
     $desktopDir = Normalize-WinPath ([Environment]::GetFolderPath("Desktop"))
     $shortcutPath = Join-Path $desktopDir "格式文档 gsdoc.lnk"
-    $launchScript = Join-Path $repoRoot "scripts\launch-gui.ps1"
+    $venvGuiExe = Normalize-WinPath (Join-Path $repoRoot ".venv\Scripts\gsdoc-gui.exe")
+    $launchScript = Normalize-WinPath (Join-Path $repoRoot "scripts\launch-gui.ps1")
 
     if (Confirm-Action -Prompt "是否在桌面创建快捷方式「格式文档 gsdoc.lnk」?" -DefaultYes $true) {
         $shell = New-Object -ComObject WScript.Shell
         $shortcut = $shell.CreateShortcut($shortcutPath)
-        $shortcut.TargetPath = "powershell.exe"
-        $shortcut.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launchScript`""
+        if (Test-Path -LiteralPath $venvGuiExe -PathType Leaf) {
+            $shortcut.TargetPath = $venvGuiExe
+            $shortcut.Arguments = ""
+        } else {
+            $shortcut.TargetPath = "powershell.exe"
+            $shortcut.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launchScript`""
+        }
         $shortcut.WorkingDirectory = $repoRoot
         $shortcut.Description = "格式文档 gsdoc — 独立零广告的本地 PDF 与 Office 工具箱"
         $shortcut.Save()

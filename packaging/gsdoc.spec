@@ -32,6 +32,7 @@ ENTRY_DIR.mkdir(parents=True, exist_ok=True)
 ENTRY_CLI = ENTRY_DIR / "entry_gsdoc_cli.py"
 ENTRY_MCP = ENTRY_DIR / "entry_gsdoc_mcp.py"
 ENTRY_GUI = ENTRY_DIR / "entry_gsdoc_gui.py"
+RTHOOK_STDIO = ENTRY_DIR / "rthook_stdio.py"
 
 ENTRY_CLI.write_text(
     "from gsdoc.cli.main import app_entry\n\nif __name__ == '__main__':\n    app_entry()\n",
@@ -43,6 +44,25 @@ ENTRY_MCP.write_text(
 )
 ENTRY_GUI.write_text(
     "from gsdoc.gui.launcher import main\n\nif __name__ == '__main__':\n    main()\n",
+    encoding="utf-8",
+)
+RTHOOK_STDIO.write_text(
+    "import os\n"
+    "import sys\n"
+    "from pathlib import Path\n"
+    "\n"
+    "if sys.stdout is None or sys.stderr is None:\n"
+    "    try:\n"
+    "        _home = os.environ.get('GSDOC_HOME', '').strip()\n"
+    "        _log_dir = Path(_home) if _home else (Path.home() / '.gsdoc')\n"
+    "        _log_dir.mkdir(parents=True, exist_ok=True)\n"
+    "        _stream = open(_log_dir / 'gui.log', 'a', encoding='utf-8', errors='replace', buffering=1)\n"
+    "    except OSError:\n"
+    "        _stream = open(os.devnull, 'w', encoding='utf-8', errors='replace')\n"
+    "    if sys.stdout is None:\n"
+    "        sys.stdout = _stream\n"
+    "    if sys.stderr is None:\n"
+    "        sys.stderr = _stream\n",
     encoding="utf-8",
 )
 
@@ -96,6 +116,7 @@ shared_hiddenimports: list[str] = [
     "uvicorn.logging",
     "uvicorn.loops",
     "uvicorn.loops.auto",
+    "uvicorn.loops.asyncio",
     "uvicorn.protocols",
     "uvicorn.protocols.http",
     "uvicorn.protocols.http.auto",
@@ -104,6 +125,13 @@ shared_hiddenimports: list[str] = [
     "uvicorn.protocols.websockets.auto",
     "uvicorn.lifespan",
     "uvicorn.lifespan.on",
+    "uvicorn.lifespan.off",
+    "anyio._backends._asyncio",
+    "h11",
+    "clr",
+    "proxy_tools",
+    "bottle",
+    "cffi",
 ]
 
 # Bundle GUI static assets so Path(__file__).parent / "static" resolves in _internal/gsdoc/gui/static
@@ -114,17 +142,37 @@ if STATIC_DIR.exists():
 shared_datas += collect_data_files("docx")
 shared_datas += collect_data_files("pptx")
 
-# Include pywebview + WebView2 bindings when installed in the build environment
-wv_datas, wv_bins, wv_hidden = _optional_collect_all("webview")
-shared_datas += wv_datas
-shared_binaries += wv_bins
-shared_hiddenimports += wv_hidden
+# pdfminer requires bundled CJK CMaps (e.g. Adobe-GB1/CNS1/Japan1) for Chinese PDF extraction
+shared_datas += collect_data_files("pdfminer")
 
-# Include optional rapidocr_onnxruntime if built with -WithOcr
-ocr_datas, ocr_bins, ocr_hidden = _optional_collect_all("rapidocr_onnxruntime")
-shared_datas += ocr_datas
-shared_binaries += ocr_bins
-shared_hiddenimports += ocr_hidden
+# Guarantee core native PDF engine DLLs (mupdfcpp, qpdf) and metadata are bundled
+for _core_pkg in ("pikepdf", "pymupdf"):
+    _d, _b, _h = collect_all(_core_pkg)
+    shared_datas += _d
+    shared_binaries += _b
+    shared_hiddenimports += _h
+
+# Collect charset_normalizer (compiled C extensions + charsets used by pdfminer)
+cn_d, cn_b, cn_h = _optional_collect_all("charset_normalizer")
+shared_datas += cn_d
+shared_binaries += cn_b
+shared_hiddenimports += cn_h
+
+# Include pywebview + WebView2/.NET bindings and PDFium/OCR runtimes when installed
+for _opt_pkg in (
+    "fitz",
+    "webview",
+    "pythonnet",
+    "clr_loader",
+    "pypdfium2_raw",
+    "pypdfium2",
+    "rapidocr_onnxruntime",
+    "onnxruntime",
+):
+    _d, _b, _h = _optional_collect_all(_opt_pkg)
+    shared_datas += _d
+    shared_binaries += _b
+    shared_hiddenimports += _h
 
 # Deduplicate hiddenimports while preserving order
 shared_hiddenimports = list(dict.fromkeys(shared_hiddenimports))
@@ -150,7 +198,7 @@ COMMON_ANALYSIS_KWARGS = dict(
     hiddenimports=shared_hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(RTHOOK_STDIO)],
     excludes=EXCLUDES,
     noarchive=False,
     optimize=0,

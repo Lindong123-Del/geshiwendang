@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import fnmatch
 import json
+import os
+import stat
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +26,7 @@ SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 _SENSITIVE_ARG_KEYS = frozenset({"user_password", "owner_password", "decrypt_password", "api_key"})
+_MAX_SCAN_ENTRIES = 2000
 
 
 def _build_tool_definitions() -> list[dict[str, Any]]:
@@ -231,6 +235,37 @@ def _require_int(args: dict[str, Any], key: str) -> int:
     return val
 
 
+def _optional_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    raise ValueError(f"参数 {key} 必须为布尔值")
+
+
+def _optional_int(args: dict[str, Any], key: str, default: int) -> int:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"参数 {key} 必须为整数")
+    return val
+
+
+def _optional_float(args: dict[str, Any], key: str, default: float) -> float:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"参数 {key} 必须为数字")
+    return float(val)
+
+
+def _is_valid_rpc_id(req_id: Any) -> bool:
+    return isinstance(req_id, (str, int)) and not isinstance(req_id, bool)
+
+
 def _collect_input_hints(args: dict[str, Any]) -> list[str]:
     inputs: list[str] = []
     for key in ("input_path", "path", "directory", "template_path"):
@@ -240,7 +275,7 @@ def _collect_input_hints(args: dict[str, Any]) -> list[str]:
     v_list = args.get("input_paths")
     if isinstance(v_list, list):
         inputs.extend(str(item) for item in v_list if item)
-    if not args.get("is_raw_text"):
+    if args.get("is_raw_text") is not True:
         outline = args.get("outline_source")
         if isinstance(outline, str) and outline.strip():
             inputs.append(outline.strip())
@@ -288,6 +323,9 @@ class GsdocMcpServer:
         req_id = msg.get("id")
         method = msg.get("method")
         params = msg.get("params")
+
+        if has_id and not _is_valid_rpc_id(req_id):
+            return _jsonrpc_error(None, -32600, "Invalid Request: id must be a string or integer")
 
         if not isinstance(method, str) or not method:
             if not has_id:
@@ -422,6 +460,7 @@ class GsdocMcpServer:
     def _handle_workspace_inspect(self, args: dict[str, Any]) -> ActionResult:
         guard = PathGuard.for_mcp()
         raw_path = args.get("path")
+        max_items = _optional_int(args, "max_items", 100)
 
         if isinstance(raw_path, str) and raw_path.strip():
             target = guard.check_path(raw_path.strip(), label="检视路径")
@@ -431,7 +470,7 @@ class GsdocMcpServer:
                 return self._list_directory(
                     target,
                     glob_pattern=str(args.get("glob") or "*"),
-                    max_items=args.get("max_items", 100),
+                    max_items=max_items,
                     guard=guard,
                 )
             return self._inspect_single_file(target, guard)
@@ -450,7 +489,7 @@ class GsdocMcpServer:
         return self._list_directory(
             dir_path,
             glob_pattern=str(args.get("glob") or "*"),
-            max_items=args.get("max_items", 100),
+            max_items=max_items,
             guard=guard,
         )
 
@@ -496,30 +535,38 @@ class GsdocMcpServer:
         dir_path: Path,
         *,
         glob_pattern: str,
-        max_items: Any,
+        max_items: int,
         guard: PathGuard,
     ) -> ActionResult:
         pattern = (glob_pattern or "*").strip() or "*"
-        limit = max(1, min(int(max_items if isinstance(max_items, int) and not isinstance(max_items, bool) else 100), 500))
+        norm_pat = pattern.replace("\\", "/")
+        if (
+            norm_pat.startswith("/")
+            or (len(norm_pat) >= 2 and norm_pat[1] == ":")
+            or ".." in norm_pat.split("/")
+        ):
+            raise GsdocError(
+                f"非法的 glob 匹配模式（禁止绝对路径或 '..' 上级跳转）: {pattern}",
+                code="SECURITY_VIOLATION",
+            )
 
-        items: list[dict[str, Any]] = []
+        limit = max(1, min(max_items, 500))
+        collected: list[dict[str, Any]] = []
         truncated = False
-        candidates = sorted(dir_path.glob(pattern), key=lambda p: (not p.is_dir(), p.name.lower()))
-        for entry in candidates:
-            # 防止符号链接逃逸出白名单目录
+        scanned = 0
+
+        def _append_entry(entry_path: Path) -> None:
             try:
-                resolved = guard.check_path(entry, label="工作区条目")
+                resolved = guard.check_path(entry_path, label="工作区条目")
             except GsdocError:
-                continue
-            if len(items) >= limit:
-                truncated = True
-                break
-            is_dir = resolved.is_dir()
+                return
             try:
-                sz = resolved.stat().st_size if resolved.is_file() else 0
+                st = resolved.stat()
             except OSError:
-                sz = 0
-            items.append(
+                return
+            is_dir = stat.S_ISDIR(st.st_mode)
+            sz = 0 if is_dir else st.st_size
+            collected.append(
                 {
                     "path": str(resolved),
                     "name": resolved.name,
@@ -528,6 +575,32 @@ class GsdocMcpServer:
                     "size_bytes": sz,
                 }
             )
+
+        if "/" not in norm_pat and "**" not in norm_pat:
+            match_all = norm_pat == "*"
+            with os.scandir(dir_path) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > _MAX_SCAN_ENTRIES:
+                        truncated = True
+                        break
+                    if not match_all and not fnmatch.fnmatch(entry.name, norm_pat):
+                        continue
+                    _append_entry(Path(entry.path))
+        else:
+            for entry in dir_path.glob(norm_pat):
+                scanned += 1
+                if scanned > _MAX_SCAN_ENTRIES:
+                    truncated = True
+                    break
+                _append_entry(entry)
+
+        collected.sort(key=lambda item: (not item["is_dir"], item["name"].lower()))
+        if len(collected) > limit:
+            truncated = True
+            items = collected[:limit]
+        else:
+            items = collected
 
         return ActionResult(
             ok=True,
@@ -558,7 +631,7 @@ class GsdocMcpServer:
 
         guard = PathGuard.for_mcp()
         action = _require_str(args, "action").lower()
-        force = bool(args.get("force", False))
+        force = _optional_bool(args, "force", False)
 
         if action == "inspect":
             return pdf_inspect(_require_str(args, "input_path"), guard=guard)
@@ -625,9 +698,7 @@ class GsdocMcpServer:
             )
 
         if action == "to_images":
-            dpi_val = args.get("dpi", 150)
-            if isinstance(dpi_val, bool) or not isinstance(dpi_val, int):
-                raise ValueError("dpi 必须为整数")
+            dpi_val = _optional_int(args, "dpi", 150)
             return pdf_to_images(
                 _require_str(args, "input_path"),
                 output_dir=args.get("output_dir"),
@@ -651,7 +722,7 @@ class GsdocMcpServer:
             output_path=args.get("output_path"),
             mode=str(args.get("mode") or "auto"),
             pages=args.get("pages"),
-            force=bool(args.get("force", False)),
+            force=_optional_bool(args, "force", False),
             guard=guard,
         )
 
@@ -659,29 +730,21 @@ class GsdocMcpServer:
         from gsdoc.core.watermark import remove_watermark
 
         guard = PathGuard.for_mcp()
-        raw_dry_run = args.get("dry_run", True)
-        if raw_dry_run is None:
-            dry_run = True
-        elif isinstance(raw_dry_run, bool):
-            dry_run = raw_dry_run
-        else:
-            raise ValueError("dry_run 必须为布尔值（默认 true，显式传 false 才会写出清理后文件）")
+        dry_run = _optional_bool(args, "dry_run", True)
 
         keywords = args.get("keywords")
         if keywords is not None and not isinstance(keywords, list):
             raise ValueError("keywords 必须为字符串数组")
 
-        ratio = args.get("min_page_ratio", 0.5)
-        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
-            raise TypeError("min_page_ratio 必须为数字")
+        ratio = _optional_float(args, "min_page_ratio", 0.5)
 
         return remove_watermark(
             _require_str(args, "input_path"),
             output_path=args.get("output_path"),
             dry_run=dry_run,
             keywords=[str(k) for k in keywords] if keywords is not None else None,
-            min_page_ratio=float(ratio),
-            force=bool(args.get("force", False)),
+            min_page_ratio=ratio,
+            force=_optional_bool(args, "force", False),
             guard=guard,
         )
 
@@ -697,12 +760,10 @@ class GsdocMcpServer:
         guard = PathGuard.for_mcp()
         action = _require_str(args, "action").lower()
         input_path = _require_str(args, "input_path")
-        force = bool(args.get("force", False))
+        force = _optional_bool(args, "force", False)
 
         if action == "inspect":
-            max_p = args.get("max_paragraphs", 80)
-            if isinstance(max_p, bool) or not isinstance(max_p, int):
-                raise ValueError("max_paragraphs 必须为整数")
+            max_p = _optional_int(args, "max_paragraphs", 80)
             return docx_inspect(input_path, max_paragraphs=max_p, guard=guard)
 
         if action == "fill_template":
@@ -724,8 +785,8 @@ class GsdocMcpServer:
                 output_path=args.get("output_path"),
                 preset=str(args.get("preset") or "standard_cn"),
                 custom_style=custom_style,
-                clean_blank_lines=bool(args.get("clean_blank_lines", True)),
-                style_tables=bool(args.get("style_tables", True)),
+                clean_blank_lines=_optional_bool(args, "clean_blank_lines", True),
+                style_tables=_optional_bool(args, "style_tables", True),
                 force=force,
                 guard=guard,
             )
@@ -763,12 +824,10 @@ class GsdocMcpServer:
 
         guard = PathGuard.for_mcp()
         action = _require_str(args, "action").lower()
-        force = bool(args.get("force", False))
+        force = _optional_bool(args, "force", False)
 
         if action == "inspect":
-            max_rows = args.get("max_rows", 30)
-            if isinstance(max_rows, bool) or not isinstance(max_rows, int):
-                raise ValueError("max_rows 必须为整数")
+            max_rows = _optional_int(args, "max_rows", 30)
             return xlsx_inspect(
                 _require_str(args, "input_path"),
                 sheet=args.get("sheet") or args.get("sheet_name"),
@@ -847,7 +906,7 @@ class GsdocMcpServer:
 
         guard = PathGuard.for_mcp()
         action = _require_str(args, "action").lower()
-        force = bool(args.get("force", False))
+        force = _optional_bool(args, "force", False)
 
         if action == "inspect":
             return pptx_inspect(_require_str(args, "input_path"), guard=guard)
@@ -872,7 +931,7 @@ class GsdocMcpServer:
                 source,
                 output_path=args.get("output_path"),
                 template_path=args.get("template_path"),
-                is_raw_text=bool(args.get("is_raw_text", False)),
+                is_raw_text=_optional_bool(args, "is_raw_text", False),
                 force=force,
                 guard=guard,
             )
@@ -889,14 +948,23 @@ class GsdocMcpServer:
             output_path=args.get("output_path"),
             output_dir=args.get("output_dir"),
             mode=str(args.get("mode") or "auto"),
-            force=bool(args.get("force", False)),
+            force=_optional_bool(args, "force", False),
             guard=guard,
         )
 
 
-def _write_json_line(out_stream: TextIO, payload: dict[str, Any]) -> None:
+def _write_json_line(out_stream: TextIO, payload: dict[str, Any] | list[dict[str, Any]]) -> None:
     out_stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
     out_stream.flush()
+
+
+def _dispatch_single_rpc(mcp_server: GsdocMcpServer, item: Any) -> dict[str, Any] | None:
+    try:
+        return mcp_server.handle_message(item)
+    except Exception as exc:  # noqa: BLE001
+        raw_id = item.get("id") if isinstance(item, dict) else None
+        req_id = raw_id if _is_valid_rpc_id(raw_id) else None
+        return _jsonrpc_error(req_id, -32603, f"Internal error: {exc}")
 
 
 def run_stdio(
@@ -905,13 +973,13 @@ def run_stdio(
     out_stream: TextIO | None = None,
     server: GsdocMcpServer | None = None,
 ) -> None:
-    """MCP stdio 主循环：逐行读取 UTF-8 JSON-RPC 2.0 消息并写出单行响应。"""
+    """MCP stdio 主循环：逐行读取 UTF-8 JSON-RPC 2.0 消息（含批处理数组）并写出单行响应。"""
     if in_stream is None and hasattr(sys.stdin, "reconfigure"):
         with contextlib.suppress(AttributeError, ValueError, OSError):
-            sys.stdin.reconfigure(encoding="utf-8")
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     if out_stream is None and hasattr(sys.stdout, "reconfigure"):
         with contextlib.suppress(AttributeError, ValueError, OSError):
-            sys.stdout.reconfigure(encoding="utf-8")
+            sys.stdout.reconfigure(encoding="utf-8", newline="\n")
 
     reader = in_stream if in_stream is not None else sys.stdin
     writer = out_stream if out_stream is not None else sys.stdout
@@ -928,12 +996,20 @@ def run_stdio(
                 _write_json_line(writer, _jsonrpc_error(None, -32700, f"Parse error: {exc.msg}"))
                 continue
 
-            try:
-                response = mcp_server.handle_message(msg)
-            except Exception as exc:  # noqa: BLE001
-                req_id = msg.get("id") if isinstance(msg, dict) else None
-                response = _jsonrpc_error(req_id, -32603, f"Internal error: {exc}")
+            if isinstance(msg, list):
+                if not msg:
+                    _write_json_line(writer, _jsonrpc_error(None, -32600, "Invalid Request: empty batch"))
+                    continue
+                batch_responses: list[dict[str, Any]] = []
+                for item in msg:
+                    resp = _dispatch_single_rpc(mcp_server, item)
+                    if resp is not None:
+                        batch_responses.append(resp)
+                if batch_responses:
+                    _write_json_line(writer, batch_responses)
+                continue
 
+            response = _dispatch_single_rpc(mcp_server, msg)
             if response is not None:
                 _write_json_line(writer, response)
     except (KeyboardInterrupt, BrokenPipeError):
@@ -942,3 +1018,4 @@ def run_stdio(
 
 if __name__ == "__main__":
     run_stdio()
+

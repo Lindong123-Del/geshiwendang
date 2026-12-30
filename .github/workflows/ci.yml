@@ -7,6 +7,9 @@ on:
       - master
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -36,6 +39,34 @@ jobs:
 
       - name: Lint with Ruff
         run: uv run ruff check src tests
+
+      - name: Validate PowerShell scripts syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $scripts = Get-ChildItem -Path "scripts" -Filter "*.ps1" -File | Sort-Object Name
+          if ($scripts.Count -eq 0) {
+            Write-Host "::error::No PowerShell scripts found under scripts/"
+            exit 1
+          }
+          $hasErrors = $false
+          foreach ($file in $scripts) {
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors -and $parseErrors.Count -gt 0) {
+              $hasErrors = $true
+              foreach ($err in $parseErrors) {
+                Write-Host "::error file=$($file.FullName),line=$($err.Extent.StartLineNumber)::PowerShell syntax error: $($err.Message)"
+              }
+            } else {
+              Write-Host "[OK] Parsed $($file.Name) with 0 errors"
+            }
+          }
+          if ($hasErrors) {
+            exit 1
+          }
 
       - name: Run test suite
         shell: bash

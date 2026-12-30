@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import shutil
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,9 +35,28 @@ def get_models_cache_dir() -> Path:
     return cache_dir
 
 
+def _strip_outer_quotes(raw: str) -> str:
+    s = raw.strip()
+    while len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    return s
+
+
+def _parse_timeout_seconds(value: Any, default: int = 120) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = int(str(value).strip()) if isinstance(value, str) else int(value)
+    except (ValueError, TypeError):
+        return default
+    if parsed <= 0:
+        return default
+    return max(5, parsed)
+
+
 def normalize_win_path(p: str | Path) -> Path:
     """规范化路径；在 Windows 上统一大写盘符。"""
-    raw = str(p).strip().strip('"').strip("'")
+    raw = _strip_outer_quotes(str(p))
     if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
         raw = raw[0].upper() + raw[1:]
     return Path(raw).expanduser()
@@ -48,7 +68,10 @@ def detect_ai_office_workspace() -> Path | None:
     if platform.system() == "Windows":
         for drive in ("G", "D", "E", "F", "C"):
             root = Path(f"{drive}:\\")
-            if not root.exists():
+            try:
+                if not root.exists():
+                    continue
+            except OSError:
                 continue
             for sub in (
                 "AI-Office-Workspace",
@@ -116,20 +139,48 @@ class GsdocConfig:
         raw_items: list[str] = []
         env_roots = os.environ.get("GSDOC_ALLOWED_ROOTS", "").strip()
         if env_roots:
-            sep = ";" if ";" in env_roots else (os.pathsep if os.pathsep in env_roots else ",")
-            raw_items.extend([item.strip() for item in env_roots.split(sep) if item.strip()])
-        raw_items.extend([item for item in self.allowed_roots if item.strip()])
-        if self.default_workspace.strip():
-            raw_items.append(self.default_workspace.strip())
+            if ";" in env_roots:
+                raw_items.extend([item.strip() for item in env_roots.split(";") if item.strip()])
+            elif os.pathsep in env_roots:
+                raw_items.extend(
+                    [item.strip() for item in env_roots.split(os.pathsep) if item.strip()]
+                )
+            elif "," in env_roots:
+                single_exists = False
+                try:
+                    single_cand = _strip_outer_quotes(env_roots)
+                    single_exists = bool(single_cand) and normalize_win_path(single_cand).exists()
+                except OSError:
+                    single_exists = False
+                if single_exists:
+                    raw_items.append(env_roots)
+                else:
+                    raw_items.extend(
+                        [item.strip() for item in env_roots.split(",") if item.strip()]
+                    )
+            else:
+                raw_items.append(env_roots)
 
-        if not raw_items:
+        if isinstance(self.allowed_roots, list):
+            for item in self.allowed_roots:
+                if isinstance(item, (str, Path)):
+                    s_item = str(item).strip()
+                    if s_item:
+                        raw_items.append(s_item)
+
+        if isinstance(self.default_workspace, (str, Path)) and str(self.default_workspace).strip():
+            raw_items.append(str(self.default_workspace).strip())
+
+        cleaned_items = [c for c in (_strip_outer_quotes(item) for item in raw_items) if c]
+
+        if not cleaned_items:
             detected = detect_ai_office_workspace()
             if detected:
-                raw_items.append(str(detected))
+                cleaned_items.append(str(detected))
 
         seen: set[str] = set()
         result: list[Path] = []
-        for item in raw_items:
+        for item in cleaned_items:
             p = normalize_win_path(item).resolve(strict=False)
             key = str(p).lower() if platform.system() == "Windows" else str(p)
             if key not in seen:
@@ -139,13 +190,18 @@ class GsdocConfig:
 
     def effective_vlm(self) -> VlmConfig:
         """环境变量优先于本地 config.json。"""
+        base_timeout = _parse_timeout_seconds(self.vlm.timeout_seconds, default=120)
+        env_timeout = os.environ.get("GSDOC_VLM_TIMEOUT")
+        timeout_val = (
+            _parse_timeout_seconds(env_timeout, default=base_timeout)
+            if env_timeout is not None
+            else base_timeout
+        )
         return VlmConfig(
             base_url=os.environ.get("GSDOC_VLM_BASE_URL", self.vlm.base_url).strip(),
             api_key=os.environ.get("GSDOC_VLM_API_KEY", self.vlm.api_key).strip(),
             model=os.environ.get("GSDOC_VLM_MODEL", self.vlm.model).strip(),
-            timeout_seconds=int(
-                os.environ.get("GSDOC_VLM_TIMEOUT", str(self.vlm.timeout_seconds or 120))
-            ),
+            timeout_seconds=timeout_val,
         )
 
     def to_safe_dict(self) -> dict[str, Any]:
@@ -164,18 +220,38 @@ def load_config() -> GsdocConfig:
     if cfg_path.exists():
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            vlm_data = data.get("vlm") or {}
-            return GsdocConfig(
-                default_workspace=str(data.get("default_workspace", "")),
-                allowed_roots=[str(x) for x in data.get("allowed_roots", []) if x],
-                enforce_mcp_roots=bool(data.get("enforce_mcp_roots", True)),
-                vlm=VlmConfig(
-                    base_url=str(vlm_data.get("base_url", "")),
-                    api_key=str(vlm_data.get("api_key", "")),
-                    model=str(vlm_data.get("model", "")),
-                    timeout_seconds=int(vlm_data.get("timeout_seconds", 120)),
-                ),
-            )
+            if isinstance(data, dict):
+                raw_vlm = data.get("vlm")
+                vlm_data = raw_vlm if isinstance(raw_vlm, dict) else {}
+                raw_roots = data.get("allowed_roots")
+                allowed_roots = (
+                    [
+                        str(x)
+                        for x in raw_roots
+                        if isinstance(x, (str, Path)) and _strip_outer_quotes(str(x))
+                    ]
+                    if isinstance(raw_roots, list)
+                    else []
+                )
+                raw_ws = data.get("default_workspace", "")
+                default_ws = str(raw_ws) if isinstance(raw_ws, (str, Path)) else ""
+                raw_enforce = data.get("enforce_mcp_roots", True)
+                enforce_mcp_roots = (
+                    raw_enforce if isinstance(raw_enforce, bool) else bool(raw_enforce)
+                )
+                return GsdocConfig(
+                    default_workspace=default_ws,
+                    allowed_roots=allowed_roots,
+                    enforce_mcp_roots=enforce_mcp_roots,
+                    vlm=VlmConfig(
+                        base_url=str(vlm_data.get("base_url") or ""),
+                        api_key=str(vlm_data.get("api_key") or ""),
+                        model=str(vlm_data.get("model") or ""),
+                        timeout_seconds=_parse_timeout_seconds(
+                            vlm_data.get("timeout_seconds"), default=120
+                        ),
+                    ),
+                )
         except (OSError, ValueError, TypeError):
             pass
 
@@ -190,8 +266,35 @@ def load_config() -> GsdocConfig:
 
 def save_config(cfg: GsdocConfig) -> Path:
     cfg_path = get_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     payload = asdict(cfg)
-    cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    content = json.dumps(payload, ensure_ascii=False, indent=2)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cfg_path.parent,
+            prefix=".config_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            if os.name == "posix":
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+            tmp.write(content)
+            tmp.flush()
+        os.replace(tmp_path, cfg_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return cfg_path
 
 
@@ -203,24 +306,48 @@ def _find_executable(names: list[str], extra_win_paths: list[str] | None = None)
     if platform.system() == "Windows" and extra_win_paths:
         for candidate in extra_win_paths:
             p = Path(candidate)
-            if p.exists() and p.is_file():
-                return str(normalize_win_path(p))
+            try:
+                if p.exists() and p.is_file():
+                    return str(normalize_win_path(p))
+            except OSError:
+                continue
     return None
+
+
+def find_ghostscript() -> str | None:
+    """定向查找 Ghostscript 可执行文件路径。"""
+    extra_win_paths: list[str] = []
+    if platform.system() == "Windows":
+        try:
+            gs_root = Path(r"C:\Program Files\gs")
+            if gs_root.exists():
+                matches = sorted(gs_root.glob("gs*/bin/gswin64c.exe"), reverse=True)
+                extra_win_paths.extend(str(p) for p in matches)
+        except OSError:
+            pass
+    return _find_executable(
+        ["gswin64c", "gswin64c.exe", "gswin32c", "gs"],
+        extra_win_paths=extra_win_paths,
+    )
 
 
 def detect_engines() -> dict[str, dict[str, Any]]:
     """探测内置核心引擎与可选外部增强引擎的可用状态。"""
+    soffice_names = (
+        ["soffice.com", "soffice", "soffice.exe", "libreoffice"]
+        if platform.system() == "Windows"
+        else ["soffice", "soffice.exe", "libreoffice"]
+    )
     soffice = _find_executable(
-        ["soffice", "soffice.exe", "libreoffice"],
+        soffice_names,
         extra_win_paths=[
+            r"C:\Program Files\LibreOffice\program\soffice.com",
             r"C:\Program Files\LibreOffice\program\soffice.exe",
+            r"C:\Program Files (x86)\LibreOffice\program\soffice.com",
             r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
         ],
     )
-    gs = _find_executable(
-        ["gswin64c", "gswin64c.exe", "gswin32c", "gs"],
-        extra_win_paths=[],
-    )
+    gs = find_ghostscript()
     mineru = _find_executable(["mineru", "mineru.exe"])
     rapidocr_available = importlib.util.find_spec("rapidocr_onnxruntime") is not None
     webview_available = importlib.util.find_spec("webview") is not None

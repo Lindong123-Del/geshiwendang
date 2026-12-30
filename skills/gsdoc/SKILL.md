@@ -9,7 +9,7 @@ Local-only PDF & Office toolbox. Prefer **MCP tools** when available; fall back 
 
 ## Mandatory Safety Rules
 
-1. **Watermark removal: ALWAYS dry-run first.** Call `watermark_remove` with `dry_run=true` (or `gsdoc pdf watermark ... --dry-run`) to inspect matched text/image/annotation objects and confirm with the user before executing removal.
+1. **Watermark removal: ALWAYS dry-run first.** Call `watermark_remove` with `dry_run=true` (or `gsdoc watermark <file> --dry-run`) to inspect matched text/image/annotation objects and confirm with the user before executing removal.
 2. **Never overwrite originals without explicit user consent.** Omit `output_path` (auto-generates `*_out` / `*_2` suffix) or write to a new filename. Only pass `force=true` / `--force` if the user explicitly asks to overwrite an existing file.
 3. **Check optional engines first.** Before running OCR, Office->PDF conversion, deep Ghostscript compression, or VLM-assisted layout recovery, call `gsdoc_status` (or `gsdoc --json status`) to verify whether `rapidocr`, `libreoffice`, `ghostscript`, `mineru`, or `vlm_byok` is available. Do not guess or blindly invoke missing engines.
 4. **Respect path guardrails.** MCP mode enforces `GSDOC_ALLOWED_ROOTS` (e.g. `AI-Office-Workspace`). On Windows, use full paths with uppercase drive letters (`C:\...`, `G:\...`).

@@ -24,7 +24,7 @@
         </button>
         <button class="nav-item" data-tab="organize">
           <span class="nav-icon">✂️</span>
-          <span>合并 / 拆分 / 转图</span>
+          <span>合并 / 拆分 / 旋转 / 加密</span>
         </button>
         <button class="nav-item" data-tab="watermark">
           <span class="nav-icon">🧹</span>
@@ -47,7 +47,7 @@
 
       <div class="sidebar-footer">
         <div class="status-pill" id="engineBadge">正在检测引擎...</div>
-        <div class="version-text" id="versionText">v0.1.0</div>
+        <div class="version-text" id="versionText">v0.1.2</div>
       </div>
     </aside>
 
@@ -60,7 +60,7 @@
         </header>
 
         <div class="card">
-          <div class="dropzone" data-input="compressFile" data-accept=".pdf">
+          <div class="dropzone" data-input="compressFile" data-accept=".pdf" data-result="compressResult">
             <input type="file" id="compressFile" accept=".pdf" hidden />
             <div class="drop-icon">📄</div>
             <div class="drop-title">把 PDF 拖到这里，或点击选择文件</div>
@@ -92,18 +92,18 @@
         </div>
       </section>
 
-      <!-- 2. PDF 合并 / 拆分 / 转图片 -->
+      <!-- 2. PDF 合并 / 拆分 / 旋转 / 加密 -->
       <section class="panel" id="tab-organize">
         <header class="panel-header">
-          <h1>PDF 合并 / 拆分 / 转图片</h1>
-          <p>告别收费弹窗，常用页面操作全都在本机秒级完成。</p>
+          <h1>PDF 合并 / 拆分 / 旋转 / 加密</h1>
+          <p>告别收费弹窗，常用页面整理与密码保护全都在本机秒级完成。</p>
         </header>
 
         <div class="grid-2">
           <div class="card">
             <h2>合并多个 PDF</h2>
             <p class="card-desc">按选择顺序把多份 PDF 合成一份。</p>
-            <div class="dropzone compact" data-input="mergeFiles" data-accept=".pdf" data-multiple="true">
+            <div class="dropzone compact" data-input="mergeFiles" data-accept=".pdf" data-multiple="true" data-result="mergeResult">
               <input type="file" id="mergeFiles" accept=".pdf" multiple hidden />
               <div class="drop-title">拖入或选择 2 个以上 PDF</div>
               <div class="drop-hint" id="mergeFilesName">未选择文件</div>
@@ -117,7 +117,7 @@
           <div class="card">
             <h2>拆分 PDF / 批量转图片</h2>
             <p class="card-desc">按页码拆分文件，或把每一页导出成高清图片打包下载。</p>
-            <div class="dropzone compact" data-input="splitFile" data-accept=".pdf">
+            <div class="dropzone compact" data-input="splitFile" data-accept=".pdf" data-result="splitResult">
               <input type="file" id="splitFile" accept=".pdf" hidden />
               <div class="drop-title">拖入或选择单个 PDF</div>
               <div class="drop-hint" id="splitFileName">未选择文件</div>
@@ -145,6 +145,67 @@
             <div class="result-box" id="splitResult"></div>
           </div>
         </div>
+
+        <div class="grid-2 section-gap">
+          <div class="card">
+            <h2>PDF 页面旋转</h2>
+            <p class="card-desc">把扫描倒置或横向的 PDF 页面旋转扶正，默认另存为新文件。</p>
+            <div class="dropzone compact" data-input="rotateFile" data-accept=".pdf" data-result="rotateResult">
+              <input type="file" id="rotateFile" accept=".pdf" hidden />
+              <div class="drop-title">拖入或选择单个 PDF</div>
+              <div class="drop-hint" id="rotateFileName">未选择文件</div>
+            </div>
+
+            <div class="inline-fields">
+              <div>
+                <label class="field-label" for="rotateAngle">旋转角度</label>
+                <select id="rotateAngle" class="input">
+                  <option value="90" selected>顺时针 90°</option>
+                  <option value="180">旋转 180°（上下颠倒）</option>
+                  <option value="270">逆时针 90°（270°）</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="rotatePages">页码范围（选填）</label>
+                <input id="rotatePages" class="input" placeholder="如 1-3,5（留空旋转全部页）" />
+              </div>
+            </div>
+
+            <div class="actions">
+              <button class="btn btn-primary" id="btnRotate">旋转并另存</button>
+            </div>
+            <div class="result-box" id="rotateResult"></div>
+          </div>
+
+          <div class="card">
+            <h2>PDF 加密 / 解密</h2>
+            <p class="card-desc">使用 AES-256 为 PDF 设置打开密码，或输入已知密码解除保护。</p>
+            <div class="dropzone compact" data-input="protectFile" data-accept=".pdf" data-result="protectResult">
+              <input type="file" id="protectFile" accept=".pdf" hidden />
+              <div class="drop-title">拖入或选择单个 PDF</div>
+              <div class="drop-hint" id="protectFileName">未选择文件</div>
+            </div>
+
+            <div class="inline-fields">
+              <div>
+                <label class="field-label" for="protectMode">操作模式</label>
+                <select id="protectMode" class="input">
+                  <option value="encrypt" selected>加密（设置 AES-256 打开密码）</option>
+                  <option value="decrypt">解密（移除已有打开密码）</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="protectPassword">密码</label>
+                <input id="protectPassword" type="password" class="input" placeholder="请输入加密或解密密码" />
+              </div>
+            </div>
+
+            <div class="actions">
+              <button class="btn btn-primary" id="btnProtect">执行加密 / 解密</button>
+            </div>
+            <div class="result-box" id="protectResult"></div>
+          </div>
+        </div>
       </section>
 
       <!-- 3. 一键去水印（两步安全确认） -->
@@ -155,7 +216,7 @@
         </header>
 
         <div class="card">
-          <div class="dropzone" data-input="wmFile" data-accept=".pdf,.docx">
+          <div class="dropzone" data-input="wmFile" data-accept=".pdf,.docx" data-result="wmPreviewResult">
             <input type="file" id="wmFile" accept=".pdf,.docx" hidden />
             <div class="drop-icon">🧹</div>
             <div class="drop-title">拖入 PDF 或 Word (.docx) 文件</div>
@@ -185,11 +246,11 @@
         </header>
 
         <div class="card">
-          <div class="dropzone" data-input="convertFile" data-accept=".pdf,.docx,.xlsx,.pptx,.md,.csv">
+          <div class="dropzone" data-input="convertFile" data-accept=".pdf,.docx,.xlsx,.pptx,.md,.csv" data-result="convertResult">
             <input type="file" id="convertFile" accept=".pdf,.docx,.xlsx,.pptx,.md,.csv" hidden />
             <div class="drop-icon">🔄</div>
             <div class="drop-title">拖入 PDF / Word / Excel / PPT / Markdown / CSV</div>
-            <div class="drop-hint" id="convertFileName">自动识别源文件类型</div>
+            <div class="drop-hint" id="convertFileName">自动识别源文件类型并推荐目标格式</div>
           </div>
 
           <div class="inline-fields">
@@ -199,6 +260,8 @@
                 <option value="docx">Word 文档 (.docx)</option>
                 <option value="xlsx">Excel 表格 (.xlsx)</option>
                 <option value="md">Markdown 文本 (.md)</option>
+                <option value="txt">纯文本 (.txt)</option>
+                <option value="images">逐页图片包 (.zip)</option>
                 <option value="pdf">PDF 文档 (.pdf)</option>
                 <option value="csv">CSV 表格 (.csv)</option>
                 <option value="pptx">PPT 演示文稿 (.pptx)</option>
@@ -227,14 +290,14 @@
       <section class="panel" id="tab-office">
         <header class="panel-header">
           <h1>Office 一键排版与批量工具</h1>
-          <p>一键整理 Word 凌乱字体行距、批量套模板填字、多份 Excel 自动合并。</p>
+          <p>一键整理 Word 凌乱字体行距、自动识别 Word 模板变量批量填字、多份 Excel 自动合并。</p>
         </header>
 
         <div class="grid-2">
           <div class="card">
             <h2>Word 一键规范排版</h2>
             <p class="card-desc">快速统一整篇文档的中文字体、字号、行距与标题层级。</p>
-            <div class="dropzone compact" data-input="normFile" data-accept=".docx">
+            <div class="dropzone compact" data-input="normFile" data-accept=".docx" data-result="normResult">
               <input type="file" id="normFile" accept=".docx" hidden />
               <div class="drop-title">拖入 Word (.docx) 文件</div>
               <div class="drop-hint" id="normFileName">未选择文件</div>
@@ -256,7 +319,7 @@
           <div class="card">
             <h2>多份 Excel 表格合并</h2>
             <p class="card-desc">把多个 .xlsx 汇总到一个文件里，支持上下追加或分 Sheet 合并。</p>
-            <div class="dropzone compact" data-input="xlsxMergeFiles" data-accept=".xlsx" data-multiple="true">
+            <div class="dropzone compact" data-input="xlsxMergeFiles" data-accept=".xlsx" data-multiple="true" data-result="xlsxMergeResult">
               <input type="file" id="xlsxMergeFiles" accept=".xlsx" multiple hidden />
               <div class="drop-title">拖入 2 个以上 Excel (.xlsx)</div>
               <div class="drop-hint" id="xlsxMergeFilesName">未选择文件</div>
@@ -273,6 +336,24 @@
             </div>
             <div class="result-box" id="xlsxMergeResult"></div>
           </div>
+        </div>
+
+        <div class="card section-gap">
+          <h2>Word 模板自动识别与批量填字</h2>
+          <p class="card-desc">拖入含 <code>{{变量名}}</code> 占位符的 Word (.docx) 模板，系统将自动识别全部待填字段并生成填写表单。</p>
+          <div class="dropzone compact" data-input="tplFile" data-accept=".docx" data-result="tplResult">
+            <input type="file" id="tplFile" accept=".docx" hidden />
+            <div class="drop-title">拖入或选择 Word 模板 (.docx)</div>
+            <div class="drop-hint" id="tplFileName">选择后自动扫描文档大纲与 {{变量}} 字段</div>
+          </div>
+
+          <div id="tplInspectMeta" class="tpl-meta"></div>
+          <div id="tplFieldsContainer" class="tpl-fields-grid"></div>
+
+          <div class="actions">
+            <button class="btn btn-primary" id="btnTplFill" disabled>生成新 Word</button>
+          </div>
+          <div class="result-box" id="tplResult"></div>
         </div>
       </section>
 
@@ -316,6 +397,10 @@
                 <input id="cfgVlmKey" type="password" class="input" placeholder="sk-..." />
               </div>
             </div>
+            <div class="form-row checkbox-row">
+              <input type="checkbox" id="cfgClearVlmKey" />
+              <label for="cfgClearVlmKey">保存时清空已保存的 API Key</label>
+            </div>
             <div class="actions">
               <button class="btn btn-primary" id="btnSaveConfig">保存本机设置</button>
             </div>
@@ -335,3 +420,4 @@
   <script src="/static/app.js"></script>
 </body>
 </html>
+
