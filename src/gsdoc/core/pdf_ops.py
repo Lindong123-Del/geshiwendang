@@ -1055,16 +1055,16 @@ def pdf_to_images(
         for idx in indices:
             page = doc.load_page(idx)
             rect = page.rect
-            page_dpi = float(dpi)
+            page_dpi = int(dpi)
             est_w = float(rect.width) * page_dpi / 72.0
             est_h = float(rect.height) * page_dpi / 72.0
             max_est = max(est_w, est_h)
             if max_est > _MAX_RENDER_DIM_PX and max_est > 0:
                 scale = _MAX_RENDER_DIM_PX / max_est
-                page_dpi = max(36.0, page_dpi * scale)
+                page_dpi = max(36, int(page_dpi * scale))
                 warnings.append(
                     f"第 {idx + 1} 页尺寸过大（按 {dpi} DPI 约 {int(est_w)}x{int(est_h)} px），"
-                    f"已自动降采样至约 {round(page_dpi, 1)} DPI（上限 {_MAX_RENDER_DIM_PX} px）以防内存溢出。"
+                    f"已自动降采样至约 {page_dpi} DPI（上限 {_MAX_RENDER_DIM_PX} px）以防内存溢出。"
                 )
 
             pix = page.get_pixmap(dpi=page_dpi, alpha=False)

@@ -160,12 +160,12 @@ def _init_rapidocr_engine() -> Any:
     return RapidOCR()
 
 
-def _clamped_dpi(page: Any, target_dpi: int, max_dim_px: int) -> float:
+def _clamped_dpi(page: Any, target_dpi: int, max_dim_px: int) -> int:
     rect = page.rect
-    eff_dpi = float(target_dpi)
+    eff_dpi = int(target_dpi)
     est_max = max(float(rect.width), float(rect.height)) * eff_dpi / 72.0
     if est_max > max_dim_px and est_max > 0:
-        eff_dpi = max(36.0, eff_dpi * (max_dim_px / est_max))
+        eff_dpi = max(36, int(eff_dpi * (max_dim_px / est_max)))
     return eff_dpi
 
 
